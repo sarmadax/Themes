@@ -1,0 +1,1392 @@
+import * as THREE from 'three';
+import gsap from 'gsap';
+import { getThemeConfig } from '../themes/registry';
+import type { ParticleStyle, ProceduralMotif, ThemeConfig, ThemeId, ThemeLandmarks } from '../themes/types';
+import {
+  emberFragmentShader,
+  fullscreenVertexShader,
+  heroArtFragmentShader,
+  heroFragmentShader,
+  particleVertexShader,
+  smokeFragmentShader,
+} from './shaders';
+import { proceduralWorldFragmentShader } from './proceduralShader';
+
+export interface StageEngineCallbacks {
+  onPhaseChange?: (phase: 'intro' | 'idle') => void;
+  onTongueUpdate?: (state: {
+    visible: boolean;
+    progress: number;
+    x: number;
+    y: number;
+    angleRad: number;
+    lengthPx: number;
+  }) => void;
+  onIntroTimelineStart?: (themeId: ThemeId, skipToB02OrA02: boolean) => void;
+  onUiReveal?: (payload: {
+    sidebar?: boolean;
+    topBar?: boolean;
+    panelLeft?: boolean;
+    panelRight?: boolean;
+    bottomStrip?: boolean;
+    tallPanel?: boolean;
+    stackPanels?: boolean;
+    roundPanel?: boolean;
+    dock?: boolean;
+    foregroundCoil?: boolean;
+    icons?: boolean;
+    glassSweep?: boolean;
+  }) => void;
+  onWebGLUnavailable?: () => void;
+}
+
+interface RainDrop {
+  x: number;
+  y: number;
+  speed: number;
+  len: number;
+  layer: number;
+  alpha: number;
+}
+
+interface SoftParticle {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  size: number;
+  alpha: number;
+  life: number;
+  maxLife: number;
+  isBurst: boolean;
+}
+
+const MOTIF_INDEX: Record<ProceduralMotif, number> = {
+  monolith: 0,
+  horizon: 1,
+  dunes: 2,
+  botanical: 3,
+  silk: 4,
+  caustics: 5,
+  eclipse: 6,
+  aurora: 7,
+  cyber: 8,
+  prism: 9,
+  rose: 10,
+  blood: 11,
+};
+
+function detectSoftwareWebGL(): boolean {
+  try {
+    const testCanvas = document.createElement('canvas');
+    const gl = testCanvas.getContext('webgl2') || testCanvas.getContext('webgl');
+    if (!gl) return true;
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
+    const gpu = String(gl.getParameter(param) || '');
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+  } catch {
+    return true;
+  }
+}
+
+export class StageEngine {
+  private container: HTMLElement;
+  private callbacks: StageEngineCallbacks;
+  private renderer: THREE.WebGLRenderer | null = null;
+  private scene: THREE.Scene;
+  private camera: THREE.OrthographicCamera;
+  private isSoftwareGl = false;
+  private disposed = false;
+
+  // Meshes & materials
+  private heroMesh: THREE.Mesh;
+  private heroMaterial: THREE.ShaderMaterial;
+  private heroArtMaterial: THREE.ShaderMaterial;
+  private proceduralMaterial: THREE.ShaderMaterial;
+  private smokeMesh: THREE.Mesh;
+  private smokeMaterial: THREE.ShaderMaterial;
+  private rainLines: THREE.LineSegments;
+  private rainMaterial: THREE.LineBasicMaterial;
+  private rainPositions: Float32Array;
+  private rainDrops: RainDrop[] = [];
+  private particlePoints: THREE.Points;
+  private particleMaterial: THREE.ShaderMaterial;
+  private particlePositions: Float32Array;
+  private particleSizes: Float32Array;
+  private particleAlphas: Float32Array;
+  private particles: SoftParticle[] = [];
+
+  // Texture management
+  private activeTexture: THREE.Texture | null = null;
+  private activeAssetUrl = '';
+  private loader = new THREE.TextureLoader();
+
+  // State
+  private currentTheme: ThemeConfig;
+  private isMobileLayout = false;
+  private reducedMotion = false;
+  private paused = false;
+  private phase: 'intro' | 'idle' = 'intro';
+  private width = 1;
+  private height = 1;
+  private pixelRatio = 1;
+
+  // Loop
+  private rafId = 0;
+  private timeoutId = 0;
+  private lastTime = 0;
+  private elapsedTime = 0;
+  private introTl: gsap.core.Timeline | null = null;
+
+  // Pointer & keyboard pan state
+  private targetPointer = { x: 0.5, y: 0.5 };
+  private smoothPointer = { x: 0.5, y: 0.5 };
+  private arrowPan = { x: 0, y: 0 };
+  private smoothArrowPan = { x: 0, y: 0 };
+  private panelAttract: { x: number; y: number } | null = null;
+
+  // Idle timers
+  private nextBlinkAt = 7.0;
+  private blinkActive = false;
+  private blinkElapsed = 0;
+  private blinkDuration = 0.16;
+
+  private nextTongueAt = 8.0;
+  private tongueActive = false;
+  private tongueElapsed = 0;
+  private tongueDuration = 0.34;
+  private tongueCooldownUntil = 0;
+
+  private nextScaleSweepAt = 12.0;
+  private scaleSweepProgress = -0.35;
+  private scaleSweepActive = false;
+
+  // Ripple
+  private rippleActive = false;
+  private rippleElapsed = 0;
+
+  // Particle densities controlled by timeline
+  private rainDensity = 0.2;
+  private particleDensity = 0.0;
+
+  // Animated scalar proxy for GSAP
+  private anim = {
+    cameraScale: 1.1,
+    reveal: 0,
+    sweepX: -0.2,
+    sweepActive: 0,
+    keyLight: 0,
+    rimLight: 0,
+    blink: 1,
+    irisGlow: 0,
+    irisPulse: 0,
+    dropletSharp: 0,
+    emberSeedGlow: 0,
+    rimSweep: -0.35,
+    focusBlur: 1,
+    headScale: 0.92,
+    eyeGlint: 0,
+    smokeOpacity: 0,
+    smokePart: 0,
+    rainDensity: 0.2,
+    particleDensity: 0,
+  };
+
+  constructor(
+    container: HTMLElement,
+    initialThemeId: ThemeId,
+    reducedMotion: boolean,
+    callbacks: StageEngineCallbacks
+  ) {
+    this.container = container;
+    this.currentTheme = getThemeConfig(initialThemeId);
+    this.reducedMotion = reducedMotion;
+    this.callbacks = callbacks;
+
+    this.width = Math.max(container.clientWidth, 1);
+    this.height = Math.max(container.clientHeight, 1);
+    this.isMobileLayout = this.width < 768;
+
+    this.scene = new THREE.Scene();
+    this.camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 10);
+    this.camera.position.z = 1;
+
+    this.isSoftwareGl = detectSoftwareWebGL();
+    try {
+      this.renderer = new THREE.WebGLRenderer({
+        antialias: !this.isSoftwareGl,
+        alpha: false,
+        powerPreference: 'high-performance',
+        preserveDrawingBuffer: false,
+      });
+    } catch {
+      this.renderer = null;
+      this.callbacks.onWebGLUnavailable?.();
+    }
+
+    const planeGeo = new THREE.PlaneGeometry(2, 2);
+
+    // 1. Bespoke Hero Artwork Shader (Themes A & B image masters)
+    this.heroMaterial = new THREE.ShaderMaterial({
+      vertexShader: fullscreenVertexShader,
+      fragmentShader: heroFragmentShader,
+      uniforms: {
+        uMap: { value: this.createPlaceholderTexture(this.currentTheme.palette.base) },
+        uResolution: { value: new THREE.Vector2(this.width, this.height) },
+        uImgAspect: { value: 16 / 9 },
+        uFocus: { value: new THREE.Vector2(0.5, 0.5) },
+        uTime: { value: 0 },
+        uMode: { value: this.currentTheme.shaderMode === 1 ? 1 : 0 },
+        uBaseColor: { value: new THREE.Color(this.currentTheme.palette.base) },
+        uDeepColor: { value: new THREE.Color(this.currentTheme.palette.deep) },
+        uCoreColor: { value: new THREE.Color(this.currentTheme.palette.core) },
+        uLightColor: { value: new THREE.Color(this.currentTheme.palette.light) },
+        uCameraScale: { value: 1.0 },
+        uParallax: { value: new THREE.Vector2(0, 0) },
+        uPointer: { value: new THREE.Vector2(0.5, 0.5) },
+        uReveal: { value: 0 },
+        uSweepX: { value: -0.2 },
+        uSweepActive: { value: 0 },
+        uKeyLight: { value: 0 },
+        uRimLight: { value: 0 },
+        uBlink: { value: 1 },
+        uIrisGlow: { value: 0 },
+        uIrisPulse: { value: 0 },
+        uIrisOffset: { value: new THREE.Vector2(0, 0) },
+        uDropletSharp: { value: 0 },
+        uBreath: { value: 0 },
+        uEmberSeedGlow: { value: 0 },
+        uRimSweep: { value: -0.35 },
+        uFocusBlur: { value: 1 },
+        uHeadScale: { value: 0.92 },
+        uHeadLean: { value: 0 },
+        uEyeGlint: { value: 0 },
+        uEyeRecoil: { value: 0 },
+        uHeadBounds: { value: new THREE.Vector4(0.65, 0.6, 0.2, 0.26) },
+        uEye0: { value: new THREE.Vector4(0.3, 0.52, 0.088, 0.056) },
+        uEye1: { value: new THREE.Vector4(0.7, 0.52, 0.088, 0.056) },
+        uIris0: { value: new THREE.Vector4(0.044, 0.068, 0, 0) },
+        uIris1: { value: new THREE.Vector4(0.044, 0.068, 0, 0) },
+        uRipplePos: { value: new THREE.Vector2(0.5, 0.5) },
+        uRippleProgress: { value: 0 },
+      },
+      depthTest: false,
+      depthWrite: false,
+    });
+
+    // 2. Universal 2.5D Procedural World Shader (All 38 additional palettes)
+    this.proceduralMaterial = new THREE.ShaderMaterial({
+      vertexShader: fullscreenVertexShader,
+      fragmentShader: proceduralWorldFragmentShader,
+      uniforms: {
+        uResolution: { value: new THREE.Vector2(this.width, this.height) },
+        uTime: { value: 0 },
+        uMotif: { value: 0 },
+        uSeed: { value: 1.0 },
+        uFocal: { value: new THREE.Vector2(0.56, 0.58) },
+        uWaveSpeed: { value: 0.3 },
+        uRingCount: { value: 5.0 },
+        uIsLight: { value: 0.0 },
+        uBaseColor: { value: new THREE.Color(this.currentTheme.palette.base) },
+        uDeepColor: { value: new THREE.Color(this.currentTheme.palette.deep) },
+        uCoreColor: { value: new THREE.Color(this.currentTheme.palette.core) },
+        uLightColor: { value: new THREE.Color(this.currentTheme.palette.light) },
+        uCameraScale: { value: 1.0 },
+        uParallax: { value: new THREE.Vector2(0, 0) },
+        uPointer: { value: new THREE.Vector2(0.5, 0.5) },
+        uReveal: { value: 0 },
+        uSweepX: { value: -0.2 },
+        uSweepActive: { value: 0 },
+        uBreath: { value: 0 },
+        uRipplePos: { value: new THREE.Vector2(0.5, 0.5) },
+        uRippleProgress: { value: 0 },
+      },
+      depthTest: false,
+      depthWrite: false,
+    });
+
+    // 2.5 Universal 2.5D Hero Artwork Shader (shaderMode === 3)
+    this.heroArtMaterial = new THREE.ShaderMaterial({
+      vertexShader: fullscreenVertexShader,
+      fragmentShader: heroArtFragmentShader,
+      uniforms: {
+        uMap: { value: this.createPlaceholderTexture(this.currentTheme.palette.base) },
+        uResolution: { value: new THREE.Vector2(this.width, this.height) },
+        uImgAspect: { value: 16 / 9 },
+        uFocus: { value: new THREE.Vector2(0.5, 0.5) },
+        uTime: { value: 0 },
+        uBaseColor: { value: new THREE.Color(this.currentTheme.palette.base) },
+        uDeepColor: { value: new THREE.Color(this.currentTheme.palette.deep) },
+        uCoreColor: { value: new THREE.Color(this.currentTheme.palette.core) },
+        uLightColor: { value: new THREE.Color(this.currentTheme.palette.light) },
+        uCameraScale: { value: 1.0 },
+        uParallax: { value: new THREE.Vector2(0, 0) },
+        uPointer: { value: new THREE.Vector2(0.5, 0.5) },
+        uReveal: { value: 0 },
+        uSweepX: { value: -0.2 },
+        uSweepActive: { value: 0 },
+        uBreath: { value: 0 },
+        uLeftCleanMask: { value: 0 },
+        uRipplePos: { value: new THREE.Vector2(0.5, 0.5) },
+        uRippleProgress: { value: 0 },
+      },
+      depthTest: false,
+      depthWrite: false,
+    });
+
+    this.heroMesh = new THREE.Mesh(
+      planeGeo,
+      this.currentTheme.shaderMode === 2
+        ? this.proceduralMaterial
+        : this.currentTheme.shaderMode === 3
+          ? this.heroArtMaterial
+          : this.heroMaterial
+    );
+    this.heroMesh.renderOrder = 0;
+    this.scene.add(this.heroMesh);
+
+    // 3. Smoke plane (Ember Coil)
+    this.smokeMaterial = new THREE.ShaderMaterial({
+      vertexShader: fullscreenVertexShader,
+      fragmentShader: smokeFragmentShader,
+      uniforms: {
+        uTime: { value: 0 },
+        uOpacity: { value: 0 },
+        uPart: { value: 0 },
+        uSmokeColor: { value: new THREE.Color('#35201C') },
+        uWarmTint: { value: new THREE.Color('#D65B35') },
+      },
+      transparent: true,
+      depthTest: false,
+      depthWrite: false,
+    });
+    this.smokeMesh = new THREE.Mesh(planeGeo, this.smokeMaterial);
+    this.smokeMesh.renderOrder = 1;
+    this.smokeMesh.visible = this.currentTheme.shaderMode === 1;
+    this.scene.add(this.smokeMesh);
+
+    // 4. Rain line system (Blue Gaze + rain-style procedural themes)
+    const rainCount = this.isMobileLayout ? 95 : 190;
+    this.rainPositions = new Float32Array(rainCount * 2 * 3);
+    for (let i = 0; i < rainCount; i++) {
+      const layer = i % 3 === 0 ? 1 : 0;
+      this.rainDrops.push({
+        x: Math.random() * 2.2 - 1.1,
+        y: Math.random() * 2.4 - 1.2,
+        speed: layer === 1 ? 1.8 + Math.random() * 0.9 : 0.95 + Math.random() * 0.55,
+        len: layer === 1 ? 0.14 + Math.random() * 0.09 : 0.065 + Math.random() * 0.055,
+        layer,
+        alpha: layer === 1 ? 0.42 : 0.18,
+      });
+    }
+    const rainGeo = new THREE.BufferGeometry();
+    rainGeo.setAttribute('position', new THREE.BufferAttribute(this.rainPositions, 3));
+    this.rainMaterial = new THREE.LineBasicMaterial({
+      color: new THREE.Color(this.currentTheme.palette.light),
+      transparent: true,
+      opacity: 0.28,
+      blending: THREE.AdditiveBlending,
+      depthTest: false,
+      depthWrite: false,
+    });
+    this.rainLines = new THREE.LineSegments(rainGeo, this.rainMaterial);
+    this.rainLines.renderOrder = 2;
+    this.rainLines.frustumCulled = false;
+    this.scene.add(this.rainLines);
+
+    // 5. Soft multi-style particle system (embers, snow, dust, petals, spores, sparks, mist)
+    const ambientCount = this.isMobileLayout ? 40 : 72;
+    const burstPool = 24;
+    const totalParticles = ambientCount + burstPool;
+    this.particlePositions = new Float32Array(totalParticles * 3);
+    this.particleSizes = new Float32Array(totalParticles);
+    this.particleAlphas = new Float32Array(totalParticles);
+
+    for (let i = 0; i < totalParticles; i++) {
+      const isBurst = i >= ambientCount;
+      this.particles.push({
+        x: Math.random() * 2 - 1,
+        y: Math.random() * 2 - 1,
+        vx: (Math.random() - 0.5) * 0.06,
+        vy: 0.08 + Math.random() * 0.16,
+        size: isBurst ? 4 + Math.random() * 5 : 2.5 + Math.random() * 5.0,
+        alpha: isBurst ? 0 : 0.3 + Math.random() * 0.55,
+        life: Math.random() * 6,
+        maxLife: 4 + Math.random() * 5,
+        isBurst,
+      });
+    }
+
+    const particleGeo = new THREE.BufferGeometry();
+    particleGeo.setAttribute('position', new THREE.BufferAttribute(this.particlePositions, 3));
+    particleGeo.setAttribute('aSize', new THREE.BufferAttribute(this.particleSizes, 1));
+    particleGeo.setAttribute('aAlpha', new THREE.BufferAttribute(this.particleAlphas, 1));
+    this.particleMaterial = new THREE.ShaderMaterial({
+      vertexShader: particleVertexShader,
+      fragmentShader: emberFragmentShader,
+      uniforms: {
+        uPixelRatio: { value: 1 },
+        uCoreColor: { value: new THREE.Color(this.currentTheme.palette.core) },
+        uLightColor: { value: new THREE.Color(this.currentTheme.palette.light) },
+      },
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthTest: false,
+      depthWrite: false,
+    });
+    this.particlePoints = new THREE.Points(particleGeo, this.particleMaterial);
+    this.particlePoints.renderOrder = 2;
+    this.particlePoints.frustumCulled = false;
+    this.scene.add(this.particlePoints);
+
+    if (this.renderer) {
+      this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+      this.updatePixelRatio();
+      this.renderer.setSize(this.width, this.height, false);
+      const canvas = this.renderer.domElement;
+      canvas.style.width = '100%';
+      canvas.style.height = '100%';
+      canvas.style.display = 'block';
+      container.appendChild(canvas);
+    }
+
+    this.applyThemeUniforms();
+    this.updateLandmarksUniforms();
+
+    if (this.currentTheme.shaderMode === 2) {
+      this.playIntro(false);
+    } else {
+      this.loadThemeTexture(this.currentTheme, this.isMobileLayout).then((tex) => {
+        if (this.disposed) {
+          tex.dispose();
+          return;
+        }
+        this.setHeroTexture(tex, this.getAssetUrl(this.currentTheme, this.isMobileLayout));
+        this.playIntro(false);
+      });
+    }
+
+    this.lastTime = performance.now();
+    this.startLoop();
+  }
+
+  private getActiveParticleStyle(): ParticleStyle {
+    if (this.currentTheme.shaderMode === 0) return 'rain';
+    if (this.currentTheme.shaderMode === 1) return 'embers';
+    return this.currentTheme.procedural?.particleStyle ?? 'dust';
+  }
+
+  private createPlaceholderTexture(hex: string): THREE.DataTexture {
+    const c = new THREE.Color(hex);
+    const data = new Uint8Array([
+      Math.round(c.r * 255),
+      Math.round(c.g * 255),
+      Math.round(c.b * 255),
+      255,
+    ]);
+    const tex = new THREE.DataTexture(data, 1, 1);
+    tex.needsUpdate = true;
+    return tex;
+  }
+
+  private getAssetUrl(theme: ThemeConfig, mobile: boolean): string {
+    if (!theme.assets) return '';
+    return mobile ? theme.assets.mobile : theme.assets.desktop;
+  }
+
+  private getLandmarks(theme: ThemeConfig, mobile: boolean): ThemeLandmarks | null {
+    if (!theme.landmarks) return null;
+    return mobile ? theme.landmarks.mobile : theme.landmarks.desktop;
+  }
+
+  private updatePixelRatio(): void {
+    const maxCap = this.isMobileLayout ? 1.5 : 2;
+    this.pixelRatio = this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, maxCap);
+    if (this.renderer) {
+      this.renderer.setPixelRatio(this.pixelRatio);
+    }
+    this.particleMaterial.uniforms.uPixelRatio.value = this.pixelRatio;
+  }
+
+  private loadThemeTexture(theme: ThemeConfig, mobile: boolean): Promise<THREE.Texture> {
+    const url = this.getAssetUrl(theme, mobile);
+    return new Promise((resolve, reject) => {
+      this.loader.load(
+        url,
+        (tex) => {
+          tex.colorSpace = THREE.SRGBColorSpace;
+          tex.minFilter = THREE.LinearFilter;
+          tex.magFilter = THREE.LinearFilter;
+          tex.generateMipmaps = false;
+          tex.wrapS = THREE.ClampToEdgeWrapping;
+          tex.wrapT = THREE.ClampToEdgeWrapping;
+          if (this.renderer) {
+            tex.anisotropy = Math.min(4, this.renderer.capabilities.getMaxAnisotropy());
+          }
+          resolve(tex);
+        },
+        undefined,
+        reject
+      );
+    });
+  }
+
+  /** Preload target theme texture (resolves immediately for procedural 2.5D worlds) */
+  public async preloadTheme(themeId: ThemeId): Promise<THREE.Texture | null> {
+    const theme = getThemeConfig(themeId);
+    if (theme.shaderMode === 2 || !theme.assets) {
+      return null;
+    }
+    return this.loadThemeTexture(theme, this.isMobileLayout);
+  }
+
+  private setHeroTexture(tex: THREE.Texture, url: string): void {
+    const prev = this.activeTexture;
+    this.heroMaterial.uniforms.uMap.value = tex;
+    this.heroArtMaterial.uniforms.uMap.value = tex;
+    this.activeTexture = tex;
+    this.activeAssetUrl = url;
+    if (prev && prev !== tex) {
+      prev.dispose();
+    }
+  }
+
+  private disposeActiveHeroTexture(): void {
+    if (this.activeTexture) {
+      this.activeTexture.dispose();
+      this.activeTexture = null;
+      this.activeAssetUrl = '';
+      const ph = this.createPlaceholderTexture(this.currentTheme.palette.base);
+      this.heroMaterial.uniforms.uMap.value = ph;
+      this.heroArtMaterial.uniforms.uMap.value = ph;
+    }
+  }
+
+  private applyThemeUniforms(): void {
+    const p = this.currentTheme.palette;
+    const mode = this.currentTheme.shaderMode;
+    const style = this.getActiveParticleStyle();
+
+    // Swap active mesh shader material
+    this.heroMesh.material =
+      mode === 2 ? this.proceduralMaterial : mode === 3 ? this.heroArtMaterial : this.heroMaterial;
+
+    // Update hero shader uniforms
+    this.heroMaterial.uniforms.uMode.value = mode === 1 ? 1 : 0;
+    this.heroMaterial.uniforms.uBaseColor.value.set(p.base);
+    this.heroMaterial.uniforms.uDeepColor.value.set(p.deep);
+    this.heroMaterial.uniforms.uCoreColor.value.set(p.core);
+    this.heroMaterial.uniforms.uLightColor.value.set(p.light);
+
+    // Update universal hero artwork shader uniforms
+    this.heroArtMaterial.uniforms.uBaseColor.value.set(p.base);
+    this.heroArtMaterial.uniforms.uDeepColor.value.set(p.deep);
+    this.heroArtMaterial.uniforms.uCoreColor.value.set(p.core);
+    this.heroArtMaterial.uniforms.uLightColor.value.set(p.light);
+    this.heroArtMaterial.uniforms.uLeftCleanMask.value = this.currentTheme.leftCleanMask ?? 0;
+
+    // Update procedural world shader uniforms
+    const proc = this.currentTheme.procedural;
+    this.proceduralMaterial.uniforms.uBaseColor.value.set(p.base);
+    this.proceduralMaterial.uniforms.uDeepColor.value.set(p.deep);
+    this.proceduralMaterial.uniforms.uCoreColor.value.set(p.core);
+    this.proceduralMaterial.uniforms.uLightColor.value.set(p.light);
+    this.proceduralMaterial.uniforms.uIsLight.value = this.currentTheme.isLight ? 1.0 : 0.0;
+    if (proc) {
+      this.proceduralMaterial.uniforms.uMotif.value = MOTIF_INDEX[proc.motif];
+      this.proceduralMaterial.uniforms.uSeed.value = proc.seed;
+      this.proceduralMaterial.uniforms.uFocal.value.set(proc.focalX, proc.focalY);
+      this.proceduralMaterial.uniforms.uWaveSpeed.value = proc.waveSpeed;
+      this.proceduralMaterial.uniforms.uRingCount.value = proc.ringCount;
+    }
+
+    // Smoke plane only on Ember Coil
+    this.smokeMesh.visible = mode === 1;
+
+    // Tinted particles locked to active palette
+    this.rainMaterial.color.set(this.currentTheme.isLight ? p.core : p.light);
+    this.rainMaterial.blending = this.currentTheme.isLight ? THREE.NormalBlending : THREE.AdditiveBlending;
+    this.particleMaterial.uniforms.uCoreColor.value.set(p.core);
+    this.particleMaterial.uniforms.uLightColor.value.set(this.currentTheme.isLight ? p.core : p.light);
+    this.particleMaterial.blending = this.currentTheme.isLight ? THREE.NormalBlending : THREE.AdditiveBlending;
+
+    this.rainLines.visible = style === 'rain';
+    this.particlePoints.visible = style !== 'rain';
+  }
+
+  private updateLandmarksUniforms(): void {
+    const lm = this.getLandmarks(this.currentTheme, this.isMobileLayout);
+    if (!lm) return;
+
+    this.heroMaterial.uniforms.uImgAspect.value = lm.imageAspect;
+    this.heroMaterial.uniforms.uFocus.value.set(lm.focusX, 1 - lm.focusY);
+    this.heroArtMaterial.uniforms.uImgAspect.value = lm.imageAspect;
+    this.heroArtMaterial.uniforms.uFocus.value.set(lm.focusX, 1 - lm.focusY);
+
+    if (lm.eyes.length === 0) return;
+    const e0 = lm.eyes[0];
+    const e1 = lm.eyes[1] || e0;
+    this.heroMaterial.uniforms.uEye0.value.set(e0.u, 1 - e0.y, e0.ax, e0.ay);
+    this.heroMaterial.uniforms.uIris0.value.set(e0.irx, e0.iry, e0.tilt, 0);
+    this.heroMaterial.uniforms.uEye1.value.set(e1.u, 1 - e1.y, e1.ax, e1.ay);
+    this.heroMaterial.uniforms.uIris1.value.set(e1.irx, e1.iry, e1.tilt, 0);
+
+    if (lm.headCenter) {
+      this.heroMaterial.uniforms.uHeadBounds.value.set(
+        lm.headCenter.u,
+        1 - lm.headCenter.y,
+        lm.headCenter.rx,
+        lm.headCenter.ry
+      );
+    }
+  }
+
+  private imageUvToViewportPx(imgU: number, imgV: number, scale: number): { x: number; y: number } {
+    const lm = this.getLandmarks(this.currentTheme, this.isMobileLayout);
+    if (!lm) return { x: this.width * 0.5, y: this.height * 0.5 };
+    const screenAspect = this.width / Math.max(this.height, 1);
+    const focusYBottom = 1 - lm.focusY;
+    let screenU = 0.5;
+    let screenV = 0.5;
+
+    if (screenAspect > lm.imageAspect) {
+      const s = lm.imageAspect / screenAspect;
+      const cy = Math.min(Math.max(focusYBottom, s * 0.5), 1 - s * 0.5);
+      screenU = (imgU - 0.5) * scale + 0.5;
+      screenV = ((imgV - cy) / s) * scale + 0.5;
+    } else {
+      const s = screenAspect / lm.imageAspect;
+      const cx = Math.min(Math.max(lm.focusX, s * 0.5), 1 - s * 0.5);
+      screenU = ((imgU - cx) / s) * scale + 0.5;
+      screenV = (imgV - 0.5) * scale + 0.5;
+    }
+
+    return {
+      x: screenU * this.width,
+      y: (1 - screenV) * this.height,
+    };
+  }
+
+  /** Swap theme assets cleanly under full switch wipe cover */
+  public applySwitchedTheme(themeId: ThemeId, preloadedTex: THREE.Texture | null): void {
+    this.currentTheme = getThemeConfig(themeId);
+    if (preloadedTex) {
+      this.setHeroTexture(preloadedTex, this.getAssetUrl(this.currentTheme, this.isMobileLayout));
+    } else {
+      // Free GPU memory when entering procedural world
+      this.disposeActiveHeroTexture();
+    }
+    this.applyThemeUniforms();
+    this.updateLandmarksUniforms();
+    this.playIntro(true);
+  }
+
+  /** GSAP frame-by-frame intro timelines for Men (architectural) & Women (organic) themes */
+  public playIntro(startAtFrame02 = false): void {
+    this.introTl?.kill();
+    this.callbacks.onIntroTimelineStart?.(this.currentTheme.id, startAtFrame02);
+
+    if (this.reducedMotion) {
+      this.jumpToFinalIntroState();
+      return;
+    }
+
+    this.phase = 'intro';
+    this.callbacks.onPhaseChange?.('intro');
+
+    const a = this.anim;
+    const isMen = this.currentTheme.section === 'men';
+    const mode = this.currentTheme.shaderMode;
+
+    if (mode === 0) {
+      // Blue Gaze (A00 -> A10)
+      Object.assign(a, {
+        cameraScale: 1.1,
+        reveal: 0,
+        sweepX: -0.15,
+        sweepActive: 0,
+        keyLight: 0,
+        rimLight: 0,
+        blink: 1,
+        irisGlow: 0,
+        irisPulse: 0,
+        dropletSharp: 0,
+        rainDensity: 0.2,
+        particleDensity: 0,
+      });
+
+      const tl = gsap.timeline({
+        onComplete: () => {
+          this.phase = 'idle';
+          this.nextBlinkAt = this.elapsedTime + 6 + Math.random() * 3;
+          this.callbacks.onPhaseChange?.('idle');
+        },
+      });
+
+      tl.to(a, { sweepActive: 1, duration: 0.12, ease: 'power2.in' }, 0.25);
+      tl.to(a, { sweepX: 1.18, duration: 0.65, ease: 'power2.out' }, 0.25);
+      tl.to(a, { sweepActive: 0, duration: 0.25, ease: 'power2.out' }, 0.85);
+      tl.to(a, { cameraScale: 1.07, reveal: 0.82, keyLight: 0.72, duration: 0.45, ease: 'power3.out' }, 0.8);
+      tl.to(a, { cameraScale: 1.02, reveal: 1.0, rimLight: 1.0, dropletSharp: 1.0, duration: 0.35, ease: 'power3.out' }, 1.15);
+      tl.to(a, { blink: 0, duration: 0.18, ease: 'expo.out' }, 1.4);
+      tl.to(a, { cameraScale: 1.0, irisGlow: 1.0, duration: 0.28, ease: 'expo.out' }, 1.4);
+      tl.fromTo(a, { irisPulse: 1.0 }, { irisPulse: 0.0, duration: 0.48, ease: 'power2.out' }, 1.42);
+      tl.to(a, { rainDensity: 1.0, duration: 0.32, ease: 'power2.out' }, 1.6);
+
+      tl.call(() => this.callbacks.onUiReveal?.({ sidebar: true }), [], 1.6);
+      tl.call(() => this.callbacks.onUiReveal?.({ topBar: true, glassSweep: true }), [], 1.8);
+      tl.call(() => this.callbacks.onUiReveal?.({ panelLeft: true }), [], 2.0);
+      tl.call(() => this.callbacks.onUiReveal?.({ panelRight: true }), [], 2.15);
+      tl.call(() => this.callbacks.onUiReveal?.({ bottomStrip: true }), [], 2.23);
+      tl.call(() => this.callbacks.onUiReveal?.({ icons: true }), [], 2.48);
+
+      if (startAtFrame02) tl.seek(0.55);
+      this.introTl = tl;
+    } else if (mode === 1) {
+      // Ember Coil (B00 -> B10)
+      Object.assign(a, {
+        cameraScale: 1.0,
+        reveal: 0,
+        emberSeedGlow: 0.45,
+        rimSweep: -0.35,
+        rimLight: 0,
+        headScale: 0.92,
+        focusBlur: 1.0,
+        eyeGlint: 0,
+        smokeOpacity: 0.15,
+        smokePart: 0,
+        particleDensity: 0.0,
+        rainDensity: 0.0,
+      });
+
+      const tl = gsap.timeline({
+        onComplete: () => {
+          this.phase = 'idle';
+          this.nextTongueAt = this.elapsedTime + 7 + Math.random() * 3;
+          this.nextScaleSweepAt = this.elapsedTime + 12;
+          this.callbacks.onPhaseChange?.('idle');
+        },
+      });
+
+      tl.to(a, { emberSeedGlow: 1.0, particleDensity: 0.55, smokeOpacity: 0.55, duration: 0.42, ease: 'sine.in' }, 0.25);
+      tl.to(a, { rimSweep: 1.35, duration: 0.85, ease: 'power1.inOut' }, 0.55);
+      tl.to(a, { emberSeedGlow: 0.0, duration: 0.45, ease: 'power2.out' }, 0.9);
+      tl.to(a, { reveal: 1.0, headScale: 0.98, rimLight: 1.0, focusBlur: 0.42, particleDensity: 1.0, duration: 0.45, ease: 'power3.out' }, 1.15);
+      tl.to(a, { headScale: 1.0, focusBlur: 0.0, eyeGlint: 1.0, duration: 0.35, ease: 'power3.out' }, 1.5);
+      tl.to(a, { smokePart: 1.0, smokeOpacity: 0.88, duration: 0.55, ease: 'power2.out' }, 1.72);
+      tl.call(() => this.triggerTongueFlick(true), [], 1.88);
+      tl.call(() => this.callbacks.onUiReveal?.({ tallPanel: true }), [], 1.78);
+      tl.call(() => this.callbacks.onUiReveal?.({ stackPanels: true }), [], 1.92);
+      tl.call(() => this.callbacks.onUiReveal?.({ roundPanel: true, foregroundCoil: true }), [], 2.12);
+      tl.call(() => this.callbacks.onUiReveal?.({ dock: true }), [], 2.38);
+      tl.call(() => this.callbacks.onUiReveal?.({ icons: true }), [], 2.66);
+
+      if (startAtFrame02) tl.seek(0.6);
+      this.introTl = tl;
+    } else {
+      // Procedural 2.5D world choreography (snappy, luminous, zero clutter)
+      Object.assign(a, {
+        cameraScale: isMen ? 1.08 : 0.96,
+        reveal: 0,
+        sweepX: -0.15,
+        sweepActive: 0,
+        rainDensity: 0.25,
+        particleDensity: 0.25,
+      });
+
+      const tl = gsap.timeline({
+        onComplete: () => {
+          this.phase = 'idle';
+          this.callbacks.onPhaseChange?.('idle');
+        },
+      });
+
+      tl.to(a, { sweepActive: 1, duration: 0.14, ease: 'power2.in' }, 0.12);
+      tl.to(a, { sweepX: 1.2, duration: 0.72, ease: 'power2.out' }, 0.12);
+      tl.to(a, { sweepActive: 0, duration: 0.24, ease: 'power2.out' }, 0.78);
+      tl.to(a, { cameraScale: 1.0, reveal: 1.0, rainDensity: 1.0, particleDensity: 1.0, duration: 0.7, ease: 'power3.out' }, 0.22);
+
+      if (isMen) {
+        tl.call(() => this.callbacks.onUiReveal?.({ sidebar: true }), [], 0.62);
+        tl.call(() => this.callbacks.onUiReveal?.({ topBar: true, glassSweep: true }), [], 0.74);
+        tl.call(() => this.callbacks.onUiReveal?.({ panelLeft: true }), [], 0.88);
+        tl.call(() => this.callbacks.onUiReveal?.({ panelRight: true }), [], 0.98);
+        tl.call(() => this.callbacks.onUiReveal?.({ bottomStrip: true }), [], 1.06);
+        tl.call(() => this.callbacks.onUiReveal?.({ icons: true }), [], 1.18);
+      } else {
+        tl.call(() => this.callbacks.onUiReveal?.({ tallPanel: true }), [], 0.64);
+        tl.call(() => this.callbacks.onUiReveal?.({ stackPanels: true }), [], 0.78);
+        tl.call(() => this.callbacks.onUiReveal?.({ roundPanel: true }), [], 0.92);
+        tl.call(() => this.callbacks.onUiReveal?.({ dock: true }), [], 1.06);
+        tl.call(() => this.callbacks.onUiReveal?.({ icons: true }), [], 1.22);
+      }
+
+      if (startAtFrame02) tl.seek(0.22);
+      this.introTl = tl;
+    }
+
+    this.syncUniformsFromAnim();
+  }
+
+  public skipIntroToFinal(): boolean {
+    if (this.phase === 'intro' && this.introTl) {
+      this.introTl.progress(1);
+      return true;
+    }
+    return false;
+  }
+
+  private jumpToFinalIntroState(): void {
+    this.introTl?.kill();
+    const isBlue = this.currentTheme.shaderMode === 0;
+    const isEmber = this.currentTheme.shaderMode === 1;
+    Object.assign(this.anim, {
+      cameraScale: 1.0,
+      reveal: 1.0,
+      sweepX: 1.3,
+      sweepActive: 0,
+      keyLight: 1.0,
+      rimLight: 1.0,
+      blink: 0,
+      irisGlow: isBlue ? 1.0 : 0,
+      irisPulse: 0,
+      dropletSharp: 1.0,
+      emberSeedGlow: 0,
+      rimSweep: 1.4,
+      focusBlur: 0,
+      headScale: 1.0,
+      eyeGlint: isEmber ? 1.0 : 0,
+      smokeOpacity: isEmber ? 0.75 : 0,
+      smokePart: 1.0,
+      rainDensity: this.reducedMotion ? 0 : 1.0,
+      particleDensity: this.reducedMotion ? 0 : 1.0,
+    });
+    this.phase = 'idle';
+    this.syncUniformsFromAnim();
+    this.callbacks.onUiReveal?.({
+      sidebar: true,
+      topBar: true,
+      panelLeft: true,
+      panelRight: true,
+      bottomStrip: true,
+      tallPanel: true,
+      stackPanels: true,
+      roundPanel: true,
+      dock: true,
+      foregroundCoil: true,
+      icons: true,
+    });
+    this.callbacks.onPhaseChange?.('idle');
+    this.renderSingleFrame();
+  }
+
+  private syncUniformsFromAnim(): void {
+    const a = this.anim;
+    const u = this.heroMaterial.uniforms;
+    u.uCameraScale.value = a.cameraScale;
+    u.uReveal.value = a.reveal;
+    u.uSweepX.value = a.sweepX;
+    u.uSweepActive.value = a.sweepActive;
+    u.uKeyLight.value = a.keyLight;
+    u.uRimLight.value = a.rimLight;
+    u.uBlink.value = a.blink;
+    u.uIrisGlow.value = a.irisGlow;
+    u.uIrisPulse.value = a.irisPulse;
+    u.uDropletSharp.value = a.dropletSharp;
+    u.uEmberSeedGlow.value = a.emberSeedGlow;
+    u.uRimSweep.value = a.rimSweep;
+    u.uFocusBlur.value = a.focusBlur;
+    u.uHeadScale.value = a.headScale;
+    u.uEyeGlint.value = a.eyeGlint;
+
+    const pu = this.proceduralMaterial.uniforms;
+    pu.uCameraScale.value = a.cameraScale;
+    pu.uReveal.value = a.reveal;
+    pu.uSweepX.value = a.sweepX;
+    pu.uSweepActive.value = a.sweepActive;
+
+    const au = this.heroArtMaterial.uniforms;
+    au.uCameraScale.value = a.cameraScale;
+    au.uReveal.value = a.reveal;
+    au.uSweepX.value = a.sweepX;
+    au.uSweepActive.value = a.sweepActive;
+
+    this.smokeMaterial.uniforms.uOpacity.value = a.smokeOpacity;
+    this.smokeMaterial.uniforms.uPart.value = a.smokePart;
+    this.rainDensity = a.rainDensity;
+    this.particleDensity = a.particleDensity;
+  }
+
+  public setPointer(clientX: number, clientY: number): void {
+    const rect = this.container.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const nx = (clientX - rect.left) / rect.width;
+    const ny = 1 - (clientY - rect.top) / rect.height;
+    this.targetPointer.x = Math.min(Math.max(nx, 0), 1);
+    this.targetPointer.y = Math.min(Math.max(ny, 0), 1);
+  }
+
+  public setArrowPan(x: number, y: number): void {
+    this.arrowPan.x = Math.max(-1, Math.min(1, x));
+    this.arrowPan.y = Math.max(-1, Math.min(1, y));
+  }
+
+  public setPanelAttract(normX: number, normY: number): void {
+    this.panelAttract = { x: normX * 2 - 1, y: (1 - normY) * 2 - 1 };
+  }
+
+  public clearPanelAttract(): void {
+    this.panelAttract = null;
+  }
+
+  public resetView(): void {
+    this.arrowPan.x = 0;
+    this.arrowPan.y = 0;
+    this.targetPointer.x = 0.5;
+    this.targetPointer.y = 0.5;
+  }
+
+  public triggerClick(clientX: number, clientY: number): void {
+    const rect = this.container.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const nx = (clientX - rect.left) / rect.width;
+    const ny = 1 - (clientY - rect.top) / rect.height;
+
+    const style = this.getActiveParticleStyle();
+    if (this.currentTheme.shaderMode !== 1) {
+      this.heroMaterial.uniforms.uRipplePos.value.set(nx, ny);
+      this.heroArtMaterial.uniforms.uRipplePos.value.set(nx, ny);
+      this.proceduralMaterial.uniforms.uRipplePos.value.set(nx, ny);
+      this.rippleActive = true;
+      this.rippleElapsed = 0;
+    }
+
+    if (style !== 'rain' && !this.reducedMotion && !this.paused) {
+      const ndcX = nx * 2 - 1;
+      const ndcY = ny * 2 - 1;
+      const count = 14 + Math.floor(Math.random() * 7);
+      let spawned = 0;
+      for (let i = 0; i < this.particles.length && spawned < count; i++) {
+        const e = this.particles[i];
+        if (!e.isBurst) continue;
+        const angle = Math.random() * Math.PI * 2;
+        const speed = 0.24 + Math.random() * 0.54;
+        e.x = ndcX;
+        e.y = ndcY;
+        e.vx = Math.cos(angle) * speed * 0.65;
+        e.vy = Math.sin(angle) * speed * 0.55 + (style === 'snow' || style === 'petals' ? -0.05 : 0.16);
+        e.life = 0;
+        e.maxLife = 0.55;
+        e.alpha = 0.92;
+        e.size = style === 'petals' ? 6 + Math.random() * 5 : 3.5 + Math.random() * 4.5;
+        spawned++;
+      }
+    }
+  }
+
+  public triggerTongueFlick(force = false): void {
+    if (this.currentTheme.shaderMode !== 1) return;
+    if (this.reducedMotion || this.paused) return;
+    if (!force && this.elapsedTime < this.tongueCooldownUntil) return;
+    this.tongueActive = true;
+    this.tongueElapsed = 0;
+    this.tongueCooldownUntil = this.elapsedTime + 2.2;
+  }
+
+  public setReducedMotion(value: boolean): void {
+    this.reducedMotion = value;
+    if (value) {
+      this.jumpToFinalIntroState();
+    } else {
+      this.rainDensity = 1.0;
+      this.particleDensity = 1.0;
+      this.syncUniformsFromAnim();
+    }
+  }
+
+  public setPaused(value: boolean): void {
+    this.paused = value;
+    if (this.introTl) {
+      if (value) this.introTl.pause();
+      else this.introTl.resume();
+    }
+  }
+
+  public resize(): void {
+    this.width = Math.max(this.container.clientWidth, 1);
+    this.height = Math.max(this.container.clientHeight, 1);
+    const nextMobile = this.width < 768;
+    this.updatePixelRatio();
+    this.heroMaterial.uniforms.uResolution.value.set(this.width, this.height);
+    this.heroArtMaterial.uniforms.uResolution.value.set(this.width, this.height);
+    this.proceduralMaterial.uniforms.uResolution.value.set(this.width, this.height);
+    if (this.renderer) {
+      this.renderer.setSize(this.width, this.height, false);
+    }
+
+    if (nextMobile !== this.isMobileLayout) {
+      this.isMobileLayout = nextMobile;
+      this.updateLandmarksUniforms();
+      if (this.currentTheme.shaderMode !== 2) {
+        const targetUrl = this.getAssetUrl(this.currentTheme, this.isMobileLayout);
+        if (targetUrl && targetUrl !== this.activeAssetUrl) {
+          this.loadThemeTexture(this.currentTheme, this.isMobileLayout).then((tex) => {
+            if (!this.disposed) this.setHeroTexture(tex, targetUrl);
+            else tex.dispose();
+          });
+        }
+      }
+    }
+    this.renderSingleFrame();
+  }
+
+  private updateRain(dt: number): void {
+    const pos = this.rainPositions;
+    const densityFactor = this.rainDensity;
+    this.rainMaterial.opacity = Math.min(0.32, densityFactor * (this.currentTheme.isLight ? 0.22 : 0.3));
+
+    for (let i = 0; i < this.rainDrops.length; i++) {
+      const d = this.rainDrops[i];
+      d.y -= d.speed * dt;
+      d.x -= d.speed * 0.14 * dt;
+      if (d.y < -1.2) {
+        d.y = 1.15 + Math.random() * 0.35;
+        d.x = Math.random() * 2.4 - 1.1;
+      }
+      const idx = i * 6;
+      const active = i / this.rainDrops.length <= densityFactor;
+      if (active) {
+        pos[idx] = d.x;
+        pos[idx + 1] = d.y;
+        pos[idx + 2] = 0;
+        pos[idx + 3] = d.x - d.len * 0.14;
+        pos[idx + 4] = d.y - d.len;
+        pos[idx + 5] = 0;
+      } else {
+        pos[idx] = pos[idx + 3] = 10;
+        pos[idx + 1] = pos[idx + 4] = 10;
+      }
+    }
+    this.rainLines.geometry.attributes.position.needsUpdate = true;
+  }
+
+  private updateSoftParticles(dt: number, style: ParticleStyle): void {
+    const density = this.particleDensity;
+    const isFalling = style === 'snow' || style === 'petals';
+    const isAmbientSlow = style === 'dust' || style === 'mist' || style === 'spores';
+    const countBase = this.particles.length - 24;
+
+    for (let i = 0; i < this.particles.length; i++) {
+      const e = this.particles[i];
+      if (e.isBurst) {
+        if (e.alpha > 0.005) {
+          e.life += dt;
+          e.x += e.vx * dt;
+          e.y += e.vy * dt;
+          e.vy += isFalling ? -0.18 * dt : 0.12 * dt;
+          const t = Math.min(1, e.life / Math.max(e.maxLife, 0.01));
+          e.alpha = (1 - t) * 0.92;
+        } else {
+          e.alpha = 0;
+        }
+      } else {
+        e.life += dt;
+        const active = i / Math.max(countBase, 1) <= density;
+        if (!active) {
+          this.particleAlphas[i] = 0;
+          continue;
+        }
+        const speedScale = style === 'sparks' ? 1.75 : isAmbientSlow ? 0.35 : 0.85;
+        const dirY = isFalling ? -1 : 1;
+        e.y += e.vy * speedScale * dirY * dt;
+        const swayAmp = style === 'petals' ? 0.095 : style === 'snow' ? 0.045 : 0.022;
+        e.x += Math.sin(this.elapsedTime * 0.9 + i * 1.7) * swayAmp * dt;
+
+        // Swirl gently toward hovered panel
+        if (this.panelAttract) {
+          const dx = this.panelAttract.x - e.x;
+          const dy = this.panelAttract.y - e.y;
+          const dist = Math.hypot(dx, dy);
+          if (dist < 0.72 && dist > 0.02) {
+            const pull = (1 - dist / 0.72) * 0.32 * dt;
+            e.x += (dx / dist) * pull - (dy / dist) * pull * 0.35;
+            e.y += (dy / dist) * pull + (dx / dist) * pull * 0.2;
+          }
+        }
+
+        if (isFalling ? e.y < -1.15 : e.y > 1.15 || e.life > e.maxLife) {
+          e.y = isFalling ? 1.1 + Math.random() * 0.15 : -1.08 - Math.random() * 0.15;
+          e.x = Math.random() * 2 - 1;
+          e.life = 0;
+        }
+
+        const fadeIn = Math.min(1, e.life / 0.6);
+        const fadeOut = isFalling ? Math.min(1, (e.y + 1.15) * 2.5) : Math.min(1, (1.15 - e.y) * 2.5);
+        const lightScale = this.currentTheme.isLight ? 0.55 : 0.85;
+        e.alpha = Math.max(
+          0,
+          fadeIn * fadeOut * (0.42 + 0.28 * Math.sin(this.elapsedTime * 2.4 + i)) * lightScale
+        );
+        if (style === 'petals' || style === 'mist') {
+          this.particleSizes[i] = e.size * (style === 'mist' ? 2.4 : 1.75);
+        } else {
+          this.particleSizes[i] = e.size;
+        }
+      }
+
+      this.particlePositions[i * 3] = e.x;
+      this.particlePositions[i * 3 + 1] = e.y;
+      this.particlePositions[i * 3 + 2] = 0;
+      if (e.isBurst) this.particleSizes[i] = e.size;
+      this.particleAlphas[i] = e.alpha;
+    }
+
+    this.particlePoints.geometry.attributes.position.needsUpdate = true;
+    this.particlePoints.geometry.attributes.aSize.needsUpdate = true;
+    this.particlePoints.geometry.attributes.aAlpha.needsUpdate = true;
+  }
+
+  private renderSingleFrame(): void {
+    if (!this.renderer || this.disposed) return;
+    this.renderer.render(this.scene, this.camera);
+  }
+
+  private scheduleNext(): void {
+    if (this.disposed) return;
+    if (this.isSoftwareGl) {
+      const gl = this.renderer?.getContext() as WebGL2RenderingContext | undefined;
+      if (gl && typeof gl.fenceSync === 'function') {
+        const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+        gl.flush();
+        const poll = () => {
+          if (this.disposed) return;
+          const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
+          if (state === gl.UNSIGNALED) {
+            this.timeoutId = window.setTimeout(poll, 5);
+          } else {
+            if (sync) gl.deleteSync(sync);
+            this.timeoutId = window.setTimeout(() => this.tick(), 65);
+          }
+        };
+        this.timeoutId = window.setTimeout(poll, 5);
+      } else {
+        this.timeoutId = window.setTimeout(() => this.tick(), 65);
+      }
+    } else {
+      this.rafId = requestAnimationFrame(() => this.tick());
+    }
+  }
+
+  private startLoop(): void {
+    this.lastTime = performance.now();
+    this.tick();
+  }
+
+  private tick(): void {
+    if (this.disposed) return;
+    const now = performance.now();
+    const dt = Math.min((now - this.lastTime) / 1000, 0.05);
+    this.lastTime = now;
+
+    if (!document.hidden && !this.paused) {
+      this.elapsedTime += dt;
+      this.heroMaterial.uniforms.uTime.value = this.elapsedTime;
+      this.heroArtMaterial.uniforms.uTime.value = this.elapsedTime;
+      this.proceduralMaterial.uniforms.uTime.value = this.elapsedTime;
+      this.smokeMaterial.uniforms.uTime.value = this.elapsedTime;
+
+      if (this.phase === 'intro') {
+        this.syncUniformsFromAnim();
+      }
+
+      const damp = 1 - Math.exp(-7.5 * dt);
+      this.smoothPointer.x += (this.targetPointer.x - this.smoothPointer.x) * damp;
+      this.smoothPointer.y += (this.targetPointer.y - this.smoothPointer.y) * damp;
+      this.smoothArrowPan.x += (this.arrowPan.x - this.smoothArrowPan.x) * damp;
+      this.smoothArrowPan.y += (this.arrowPan.y - this.smoothArrowPan.y) * damp;
+
+      this.heroMaterial.uniforms.uPointer.value.set(this.smoothPointer.x, this.smoothPointer.y);
+      this.heroArtMaterial.uniforms.uPointer.value.set(this.smoothPointer.x, this.smoothPointer.y);
+      this.proceduralMaterial.uniforms.uPointer.value.set(this.smoothPointer.x, this.smoothPointer.y);
+
+      const maxPx = this.currentTheme.interaction.parallaxPx;
+      const offsetX = (this.smoothPointer.x - 0.5) * 2 + this.smoothArrowPan.x * 0.9;
+      const offsetY = (this.smoothPointer.y - 0.5) * 2 + this.smoothArrowPan.y * 0.9;
+      const uvParallaxX = (Math.max(-1, Math.min(1, offsetX)) * maxPx) / Math.max(this.width, 1);
+      const uvParallaxY = (Math.max(-1, Math.min(1, offsetY)) * maxPx) / Math.max(this.height, 1);
+
+      if (!this.reducedMotion) {
+        this.heroMaterial.uniforms.uParallax.value.set(uvParallaxX, uvParallaxY);
+        this.heroArtMaterial.uniforms.uParallax.value.set(uvParallaxX, uvParallaxY);
+        this.proceduralMaterial.uniforms.uParallax.value.set(uvParallaxX, uvParallaxY);
+      } else {
+        this.heroMaterial.uniforms.uParallax.value.set(0, 0);
+        this.heroArtMaterial.uniforms.uParallax.value.set(0, 0);
+        this.proceduralMaterial.uniforms.uParallax.value.set(0, 0);
+      }
+
+      // Breathing cycle
+      const breath =
+        !this.reducedMotion && this.phase === 'idle'
+          ? (Math.sin((this.elapsedTime / this.currentTheme.idle.breathCycleSec) * Math.PI * 2) * 0.5 + 0.5) *
+            this.currentTheme.idle.breathScaleDelta
+          : 0;
+      this.heroMaterial.uniforms.uBreath.value = breath;
+      this.heroArtMaterial.uniforms.uBreath.value = breath;
+      this.proceduralMaterial.uniforms.uBreath.value = breath;
+
+      // Click ripple progression
+      if (this.rippleActive) {
+        this.rippleElapsed += dt;
+        const p = this.rippleElapsed / 0.45;
+        if (p >= 1) {
+          this.rippleActive = false;
+          this.heroMaterial.uniforms.uRippleProgress.value = 0;
+          this.heroArtMaterial.uniforms.uRippleProgress.value = 0;
+          this.proceduralMaterial.uniforms.uRippleProgress.value = 0;
+        } else {
+          this.heroMaterial.uniforms.uRippleProgress.value = p;
+          this.heroArtMaterial.uniforms.uRippleProgress.value = p;
+          this.proceduralMaterial.uniforms.uRippleProgress.value = p;
+        }
+      }
+
+      // Theme A (Blue Gaze) hero eye interactions
+      if (this.currentTheme.shaderMode === 0) {
+        const irisPx = this.currentTheme.interaction.irisTrackPx;
+        const gX = ((this.smoothPointer.x - 0.5) * 2 * irisPx) / Math.max(this.width, 1);
+        const gY = ((this.smoothPointer.y - 0.5) * 2 * irisPx) / Math.max(this.height, 1);
+        this.heroMaterial.uniforms.uIrisOffset.value.set(this.reducedMotion ? 0 : gX, this.reducedMotion ? 0 : gY);
+
+        if (!this.reducedMotion && this.phase === 'idle') {
+          if (!this.blinkActive && this.elapsedTime >= this.nextBlinkAt) {
+            this.blinkActive = true;
+            this.blinkElapsed = 0;
+            this.blinkDuration = this.currentTheme.idle.blinkDurationMs / 1000;
+          }
+          if (this.blinkActive) {
+            this.blinkElapsed += dt;
+            const t = this.blinkElapsed / Math.max(this.blinkDuration, 0.08);
+            if (t >= 1) {
+              this.blinkActive = false;
+              this.heroMaterial.uniforms.uBlink.value = 0;
+              this.nextBlinkAt = this.elapsedTime + 6 + Math.random() * 3;
+            } else {
+              this.heroMaterial.uniforms.uBlink.value = Math.sin(t * Math.PI);
+            }
+          }
+        }
+      }
+
+      // Theme B (Ember Coil) hero serpent interactions
+      if (this.currentTheme.shaderMode === 1) {
+        const lm = this.getLandmarks(this.currentTheme, this.isMobileLayout);
+        const head = lm?.headCenter;
+        let recoil = 0;
+        if (!this.reducedMotion && head) {
+          const headScreen = this.imageUvToViewportPx(head.u, 1 - head.y, this.anim.headScale);
+          const pxX = this.smoothPointer.x * this.width;
+          const pxY = (1 - this.smoothPointer.y) * this.height;
+          const distToHead = Math.hypot(pxX - headScreen.x, pxY - headScreen.y) / Math.max(this.width, 1);
+          const leanDeg =
+            Math.max(-1, Math.min(1, (this.smoothPointer.x - head.u) * 2.2)) *
+            this.currentTheme.interaction.headLeanDeg;
+          this.heroMaterial.uniforms.uHeadLean.value = THREE.MathUtils.degToRad(leanDeg);
+
+          if (distToHead < 0.14 && this.phase === 'idle') {
+            recoil = 1 - distToHead / 0.14;
+            if (distToHead < 0.095) this.triggerTongueFlick(false);
+          }
+        }
+        const recoilScale = 1.0 - recoil * 0.01;
+        this.heroMaterial.uniforms.uHeadScale.value = this.anim.headScale * recoilScale;
+        this.heroMaterial.uniforms.uEyeRecoil.value = recoil;
+
+        if (!this.reducedMotion && this.phase === 'idle') {
+          if (!this.scaleSweepActive && this.elapsedTime >= this.nextScaleSweepAt) {
+            this.scaleSweepActive = true;
+            this.scaleSweepProgress = -0.35;
+          }
+          if (this.scaleSweepActive) {
+            this.scaleSweepProgress += dt * 0.72;
+            this.heroMaterial.uniforms.uRimSweep.value = this.scaleSweepProgress;
+            if (this.scaleSweepProgress >= 1.45) {
+              this.scaleSweepActive = false;
+              this.nextScaleSweepAt = this.elapsedTime + this.currentTheme.idle.scaleHighlightCycleSec;
+            }
+          }
+          if (!this.tongueActive && this.elapsedTime >= this.nextTongueAt) {
+            this.triggerTongueFlick(true);
+            this.nextTongueAt = this.elapsedTime + 7 + Math.random() * 3;
+          }
+        }
+
+        if (this.tongueActive && lm?.tongueOrigin) {
+          this.tongueElapsed += dt;
+          const p = this.tongueElapsed / this.tongueDuration;
+          if (p >= 1) {
+            this.tongueActive = false;
+            this.callbacks.onTongueUpdate?.({ visible: false, progress: 0, x: 0, y: 0, angleRad: 0, lengthPx: 0 });
+          } else {
+            const origin = this.imageUvToViewportPx(
+              lm.tongueOrigin.u,
+              1 - lm.tongueOrigin.y,
+              this.anim.headScale * recoilScale
+            );
+            this.callbacks.onTongueUpdate?.({
+              visible: true,
+              progress: p,
+              x: origin.x + uvParallaxX * this.width * -0.4,
+              y: origin.y + uvParallaxY * this.height * 0.4,
+              angleRad: lm.tongueOrigin.angleRad,
+              lengthPx: lm.tongueOrigin.length * this.width,
+            });
+          }
+        }
+      }
+
+      // Update active atmospheric particle layer
+      const pStyle = this.getActiveParticleStyle();
+      if (pStyle === 'rain') {
+        this.updateRain(dt);
+      } else {
+        this.updateSoftParticles(dt, pStyle);
+      }
+
+      this.renderSingleFrame();
+    }
+
+    this.scheduleNext();
+  }
+
+  public dispose(): void {
+    this.disposed = true;
+    this.introTl?.kill();
+    cancelAnimationFrame(this.rafId);
+    window.clearTimeout(this.timeoutId);
+
+    if (this.activeTexture) this.activeTexture.dispose();
+    const currentMap = this.heroMaterial.uniforms.uMap.value as THREE.Texture | null;
+    if (currentMap && currentMap !== this.activeTexture) currentMap.dispose();
+
+    this.heroMesh.geometry.dispose();
+    this.heroMaterial.dispose();
+    this.heroArtMaterial.dispose();
+    this.proceduralMaterial.dispose();
+    this.smokeMaterial.dispose();
+    this.rainLines.geometry.dispose();
+    this.rainMaterial.dispose();
+    this.particlePoints.geometry.dispose();
+    this.particleMaterial.dispose();
+
+    if (this.renderer) {
+      this.renderer.dispose();
+      const canvas = this.renderer.domElement;
+      if (canvas.parentElement === this.container) {
+        this.container.removeChild(canvas);
+      }
+    }
+  }
+}

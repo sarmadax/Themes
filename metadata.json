@@ -1,0 +1,6 @@
+{
+  "name": "AlphaPips Theme Experience",
+  "description": "Two living 2.5D layered dashboard themes—Blue Gaze and Ember Coil—rendered with Three.js shaders, GPU particles, GSAP motion choreography, and tinted glass panels.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
