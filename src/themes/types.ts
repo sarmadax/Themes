@@ -2,6 +2,19 @@ export type ThemeId = string;
 
 export type ThemeSection = 'men' | 'women';
 
+export type ImageFormat = 'desktop' | 'ultrawide' | 'tablet' | 'mobile';
+
+export interface NormalizedBox {
+  /** Normalized top-left X (0..1) */
+  x: number;
+  /** Normalized top-left Y (0..1) */
+  y: number;
+  /** Normalized width (0..1) */
+  w: number;
+  /** Normalized height (0..1) */
+  h: number;
+}
+
 export type ProceduralMotif =
   | 'monolith'
   | 'horizon'
@@ -62,6 +75,8 @@ export interface ThemeLandmarks {
   /** Focal point used for cover cropping (0..1 from top-left) */
   focusX: number;
   focusY: number;
+  /** Optional explicit subject safe box (must never be cropped or covered by glass UI) */
+  safeBox?: NormalizedBox;
   /** Eyes used for blinking / iris tracking / glint */
   eyes: EyeLandmark[];
   /** Primary head center in image space (u, y from top) */
@@ -86,7 +101,7 @@ export interface HeroMotionSpec {
   blinkIntervalSec?: number;
   /** Use mechanical iris aperture shutter blink instead of organic eyelid */
   mechanicalShutter?: boolean;
-  /** Render crisp horizontal anamorphic headlight/lens flare at focal glints */
+  /** Render crisp horizontal anamorphic headlight/lens flare at focal glints (sweeping, hidden when motion reduced) */
   anamorphicFlare?: boolean;
   /** Optional base framing zoom (e.g. 1.28 to cleanly eliminate image letterbox bars) */
   cropZoom?: number;
@@ -104,6 +119,14 @@ export interface HeroMotionSpec {
   tiltDeg?: number;
   /** Interval in seconds between periodic rim-light sweeps during idle */
   sweepIntervalSec?: number;
+  /** Exposure lift multiplier for dark artworks (default 1.0) */
+  exposure?: number;
+  /** Shadow lift floor for very dark themes like W20 / M20 / W13 (default 0.0) */
+  shadowLift?: number;
+  /** Rim highlight boost multiplier (default 1.0) */
+  rimBoost?: number;
+  /** Particle density/glow boost multiplier (default 1.0) */
+  particleBoost?: number;
 }
 
 export interface ThemeConfig {

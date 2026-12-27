@@ -29,6 +29,7 @@ export const emberCoilTheme: ThemeConfig = {
       imageAspect: 16 / 9,
       focusX: 0.56,
       focusY: 0.45,
+      safeBox: { x: 0.38, y: 0.18, w: 0.52, h: 0.52 },
       eyes: [
         { u: 0.677, y: 0.354, ax: 0.033, ay: 0.062, irx: 0.025, iry: 0.052, tilt: 0.0 },
         { u: 0.677, y: 0.354, ax: 0.0, ay: 0.0, irx: 0.0, iry: 0.0, tilt: 0.0 },
@@ -40,6 +41,7 @@ export const emberCoilTheme: ThemeConfig = {
       imageAspect: 9 / 16,
       focusX: 0.48,
       focusY: 0.3,
+      safeBox: { x: 0.08, y: 0.14, w: 0.84, h: 0.40 },
       eyes: [
         { u: 0.558, y: 0.358, ax: 0.058, ay: 0.034, irx: 0.048, iry: 0.028, tilt: -0.05 },
         { u: 0.232, y: 0.326, ax: 0.028, ay: 0.022, irx: 0.02, iry: 0.018, tilt: 0.08 },

@@ -21,6 +21,11 @@ interface RawLevelSpec {
   isMaxPower?: boolean;
   heroDesktop?: string;
   heroMobile?: string;
+  mobileFocusX?: number;
+  mobileFocusY?: number;
+  mobileEyes?: import('./types').EyeLandmark[];
+  mobileSafeBox?: import('./types').NormalizedBox;
+  desktopSafeBox?: import('./types').NormalizedBox;
   leftCleanMask?: number;
   heroMotion?: HeroMotionSpec;
   focalX?: number;
@@ -71,13 +76,15 @@ function buildProceduralTheme(section: ThemeSection, raw: RawLevelSpec): ThemeCo
               imageAspect: 16 / 9,
               focusX: raw.focalX ?? 0.5,
               focusY: raw.focalY ?? 0.44,
-              eyes: [],
+              ...(raw.desktopSafeBox ? { safeBox: raw.desktopSafeBox } : {}),
+              eyes: raw.heroMotion?.eyes ?? [],
             },
             mobile: {
-              imageAspect: 16 / 9,
-              focusX: raw.focalX ?? (isMen ? 0.5 : 0.7),
-              focusY: raw.focalY ?? 0.36,
-              eyes: [],
+              imageAspect: raw.heroMobile ? 9 / 16 : 16 / 9,
+              focusX: raw.mobileFocusX ?? (raw.heroMobile ? 0.5 : (raw.focalX ?? (isMen ? 0.5 : 0.7))),
+              focusY: raw.mobileFocusY ?? (raw.heroMobile ? 0.34 : (raw.focalY ?? 0.36)),
+              ...(raw.mobileSafeBox ? { safeBox: raw.mobileSafeBox } : {}),
+              eyes: raw.mobileEyes ?? (raw.heroMobile ? [] : (raw.heroMotion?.eyes ?? [])),
             },
           },
         }
@@ -138,6 +145,14 @@ export const MEN_PROCEDURAL_THEMES: ThemeConfig[] = [
     motif: 'monolith',
     particleStyle: 'mist',
     heroDesktop: '/src/assets/images/monochrome_silver_gaze_1798366513168.jpg',
+    heroMobile: '/src/assets/images/men1_mono_mobile_1798401320897.jpg',
+    mobileFocusX: 0.50,
+    mobileFocusY: 0.32,
+    mobileSafeBox: { x: 0.08, y: 0.08, w: 0.84, h: 0.50 },
+    mobileEyes: [
+      { u: 0.330, y: 0.292, ax: 0.088, ay: 0.025, irx: 0.042, iry: 0.021, tilt: -0.02 },
+      { u: 0.674, y: 0.291, ax: 0.088, ay: 0.025, irx: 0.042, iry: 0.021, tilt: 0.02 },
+    ],
     focalX: 0.50,
     focalY: 0.48,
     heroMotion: {
@@ -169,6 +184,14 @@ export const MEN_PROCEDURAL_THEMES: ThemeConfig[] = [
     motif: 'monolith',
     particleStyle: 'sparks',
     heroDesktop: '/src/assets/images/graphite_silver_ronin_1798362978707.jpg',
+    heroMobile: '/src/assets/images/men2_graphite_mobile_1798401321323.jpg',
+    mobileFocusX: 0.50,
+    mobileFocusY: 0.29,
+    mobileSafeBox: { x: 0.08, y: 0.08, w: 0.84, h: 0.46 },
+    mobileEyes: [
+      { u: 0.292, y: 0.256, ax: 0.092, ay: 0.026, irx: 0.042, iry: 0.020, tilt: -0.04 },
+      { u: 0.706, y: 0.256, ax: 0.092, ay: 0.026, irx: 0.042, iry: 0.020, tilt: 0.04 },
+    ],
     focalX: 0.50,
     focalY: 0.42,
     heroMotion: {
@@ -412,6 +435,10 @@ export const MEN_PROCEDURAL_THEMES: ThemeConfig[] = [
     motif: 'eclipse',
     particleStyle: 'dust',
     heroDesktop: '/src/assets/images/midnight_luxury_jet_1798309570050.jpg',
+    heroMobile: '/src/assets/images/men11_jet_mobile_1798401321432.jpg',
+    mobileFocusX: 0.46,
+    mobileFocusY: 0.40,
+    mobileSafeBox: { x: 0.05, y: 0.24, w: 0.82, h: 0.34 },
     focalX: 0.50,
     focalY: 0.42,
     heroMotion: { archetype: 'machine', glintX: 0.66, glintY: 0.38, glint2X: 0.40, glint2Y: 0.48, anamorphicFlare: true, tiltDeg: 1.4, sweepIntervalSec: 5.8 },
@@ -475,6 +502,10 @@ export const MEN_PROCEDURAL_THEMES: ThemeConfig[] = [
     motif: 'dunes',
     particleStyle: 'dust',
     heroDesktop: '/src/assets/images/dark_champagne_yacht_1798309570782.jpg',
+    heroMobile: '/src/assets/images/men14_yacht_mobile_1798401322085.jpg',
+    mobileFocusX: 0.52,
+    mobileFocusY: 0.47,
+    mobileSafeBox: { x: 0.08, y: 0.36, w: 0.86, h: 0.24 },
     focalX: 0.52,
     focalY: 0.38,
     heroMotion: { archetype: 'machine', glintX: 0.54, glintY: 0.36, glint2X: 0.29, glint2Y: 0.41, anamorphicFlare: true, waterShimmer: true, tiltDeg: 0.9, sweepIntervalSec: 6.0 },
@@ -491,6 +522,10 @@ export const MEN_PROCEDURAL_THEMES: ThemeConfig[] = [
     motif: 'cyber',
     particleStyle: 'sparks',
     heroDesktop: '/src/assets/images/neon_cyber_jet_1798309247499.jpg',
+    heroMobile: '/src/assets/images/men15_fighter_mobile_1798401323055.jpg',
+    mobileFocusX: 0.52,
+    mobileFocusY: 0.30,
+    mobileSafeBox: { x: 0.06, y: 0.14, w: 0.90, h: 0.32 },
     focalX: 0.50,
     focalY: 0.38,
     heroMotion: { archetype: 'machine', glintX: 0.41, glintY: 0.29, glint2X: 0.67, glint2Y: 0.41, anamorphicFlare: true, lightningFlash: true, tiltDeg: 1.5, sweepIntervalSec: 5.0 },
@@ -572,6 +607,14 @@ export const MEN_PROCEDURAL_THEMES: ThemeConfig[] = [
     motif: 'caustics',
     particleStyle: 'embers',
     heroDesktop: '/src/assets/images/teal_copper_owl_1798362470656.jpg',
+    heroMobile: '/src/assets/images/men19_owl_mobile_1798401322047.jpg',
+    mobileFocusX: 0.50,
+    mobileFocusY: 0.26,
+    mobileSafeBox: { x: 0.06, y: 0.06, w: 0.88, h: 0.42 },
+    mobileEyes: [
+      { u: 0.324, y: 0.242, ax: 0.068, ay: 0.038, irx: 0.056, iry: 0.032, tilt: 0 },
+      { u: 0.674, y: 0.240, ax: 0.068, ay: 0.038, irx: 0.056, iry: 0.032, tilt: 0 },
+    ],
     focalX: 0.50,
     focalY: 0.44,
     heroMotion: {
@@ -620,7 +663,11 @@ export const MEN_PROCEDURAL_THEMES: ThemeConfig[] = [
       anamorphicFlare: true,
       lightningFlash: true,
       tiltDeg: 0.9,
-      sweepIntervalSec: 5.0,
+      sweepIntervalSec: 4.4,
+      exposure: 1.48,
+      shadowLift: 0.12,
+      rimBoost: 1.72,
+      particleBoost: 1.55,
     },
     waveSpeed: 0.44,
   }),
@@ -1005,7 +1052,11 @@ export const WOMEN_PROCEDURAL_THEMES: ThemeConfig[] = [
       blinkIntervalSec: 5.8,
       anamorphicFlare: true,
       tiltDeg: 0.8,
-      sweepIntervalSec: 5.4,
+      sweepIntervalSec: 5.2,
+      exposure: 1.40,
+      shadowLift: 0.10,
+      rimBoost: 1.40,
+      particleBoost: 1.25,
     },
     waveSpeed: 0.2,
   }),
@@ -1169,7 +1220,7 @@ export const WOMEN_PROCEDURAL_THEMES: ThemeConfig[] = [
     motif: 'rose',
     particleStyle: 'petals',
     heroDesktop: '/src/assets/images/royal_black_rose_panther_1798309250072.jpg',
-    leftCleanMask: 0.96,
+    leftCleanMask: 0.56,
     focalX: 0.68,
     focalY: 0.40,
     heroMotion: {
@@ -1185,7 +1236,11 @@ export const WOMEN_PROCEDURAL_THEMES: ThemeConfig[] = [
       blinkIntervalSec: 5.6,
       anamorphicFlare: true,
       tiltDeg: 0.8,
-      sweepIntervalSec: 5.5,
+      sweepIntervalSec: 4.4,
+      exposure: 1.68,
+      shadowLift: 0.16,
+      rimBoost: 1.88,
+      particleBoost: 1.62,
     },
     waveSpeed: 0.3,
   }),

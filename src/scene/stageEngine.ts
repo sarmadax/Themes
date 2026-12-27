@@ -11,6 +11,13 @@ import {
   smokeFragmentShader,
 } from './shaders';
 import { proceduralWorldFragmentShader } from './proceduralShader';
+import {
+  computeImagePlacement,
+  getBestImageFormat,
+  getThemeIntensityTier,
+  imageUvToScreenPx,
+  resolveAssetUrlForFormat,
+} from './imagePlacement';
 
 export interface StageEngineCallbacks {
   onPhaseChange?: (phase: 'intro' | 'idle') => void;
@@ -58,6 +65,7 @@ interface SoftParticle {
   alpha: number;
   life: number;
   maxLife: number;
+  depthLayer: 0 | 1 | 2;
   isBurst: boolean;
 }
 
@@ -211,6 +219,14 @@ export class StageEngine {
   private lightningElapsed = 0;
   private lightningDuration = 0.42;
 
+  // Section 6 & 8: Idle drift + adaptive FPS governor + preferred image format
+  private idleActive = false;
+  private smoothIdleDrift = 0;
+  private fpsWindowMs = 0;
+  private fpsFrames = 0;
+  private perfScale = 1.0;
+  private preferredFormat: 'avif' | 'webp' | 'jpg' = 'webp';
+
   constructor(
     container: HTMLElement,
     initialThemeId: ThemeId,
@@ -288,6 +304,10 @@ export class StageEngine {
         uIris1: { value: new THREE.Vector4(0.044, 0.068, 0, 0) },
         uRipplePos: { value: new THREE.Vector2(0.5, 0.5) },
         uRippleProgress: { value: 0 },
+        uPlacementScale: { value: new THREE.Vector2(1, 1) },
+        uPlacementCenter: { value: new THREE.Vector2(0.5, 0.5) },
+        uReducedMotion: { value: this.reducedMotion ? 1.0 : 0.0 },
+        uIdleDrift: { value: 0.0 },
       },
       depthTest: false,
       depthWrite: false,
@@ -373,6 +393,13 @@ export class StageEngine {
         uLeftCleanMask: { value: 0 },
         uRipplePos: { value: new THREE.Vector2(0.5, 0.5) },
         uRippleProgress: { value: 0 },
+        uPlacementScale: { value: new THREE.Vector2(1, 1) },
+        uPlacementCenter: { value: new THREE.Vector2(0.5, 0.5) },
+        uReducedMotion: { value: this.reducedMotion ? 1.0 : 0.0 },
+        uExposure: { value: 1.0 },
+        uShadowLift: { value: 0.0 },
+        uRimBoost: { value: 1.0 },
+        uTierIntensity: { value: 1.0 },
       },
       depthTest: false,
       depthWrite: false,
@@ -448,15 +475,18 @@ export class StageEngine {
 
     for (let i = 0; i < totalParticles; i++) {
       const isBurst = i >= ambientCount;
+      const depthLayer = (i % 3) as 0 | 1 | 2;
+      const layerSizeMult = depthLayer === 2 ? 1.35 : depthLayer === 1 ? 1.0 : 0.65;
       this.particles.push({
         x: Math.random() * 2 - 1,
         y: Math.random() * 2 - 1,
         vx: (Math.random() - 0.5) * 0.06,
         vy: 0.08 + Math.random() * 0.16,
-        size: isBurst ? 4 + Math.random() * 5 : 2.5 + Math.random() * 5.0,
+        size: isBurst ? 4 + Math.random() * 5 : (2.4 + Math.random() * 4.4) * layerSizeMult,
         alpha: isBurst ? 0 : 0.3 + Math.random() * 0.55,
         life: Math.random() * 6,
         maxLife: 4 + Math.random() * 5,
+        depthLayer,
         isBurst,
       });
     }
@@ -552,8 +582,7 @@ export class StageEngine {
     this.particleMaterial.uniforms.uPixelRatio.value = this.pixelRatio;
   }
 
-  private loadThemeTexture(theme: ThemeConfig, mobile: boolean): Promise<THREE.Texture> {
-    const url = this.getAssetUrl(theme, mobile);
+  private loadTextureFromUrl(url: string): Promise<THREE.Texture> {
     return new Promise((resolve, reject) => {
       this.loader.load(
         url,
@@ -573,6 +602,27 @@ export class StageEngine {
         reject
       );
     });
+  }
+
+  private async loadThemeTexture(theme: ThemeConfig, mobile: boolean): Promise<THREE.Texture> {
+    const baseUrl = this.getAssetUrl(theme, mobile);
+    this.preferredFormat = await getBestImageFormat();
+    const order: Array<'avif' | 'webp' | 'jpg'> =
+      this.preferredFormat === 'avif'
+        ? ['avif', 'webp', 'jpg']
+        : this.preferredFormat === 'webp'
+          ? ['webp', 'jpg']
+          : ['jpg'];
+    let lastErr: unknown;
+    for (const fmt of order) {
+      const candidate = resolveAssetUrlForFormat(baseUrl, fmt);
+      try {
+        return await this.loadTextureFromUrl(candidate);
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr ?? new Error(`Failed to load asset: ${baseUrl}`);
   }
 
   /** Preload target theme texture (resolves immediately for procedural 2.5D worlds) */
@@ -627,6 +677,10 @@ export class StageEngine {
     const archIdx =
       hm?.archetype === 'character' ? 1 : hm?.archetype === 'wildlife' ? 2 : hm?.archetype === 'landscape' ? 3 : 0;
     const au = this.heroArtMaterial.uniforms;
+    const placement = computeImagePlacement(this.currentTheme, this.width, this.height, 1.0);
+    const useMobile = placement.usingMobileAsset;
+    const lmEyes = useMobile ? this.currentTheme.landmarks?.mobile?.eyes : hm?.eyes;
+
     au.uBaseColor.value.set(p.base);
     au.uDeepColor.value.set(p.deep);
     au.uCoreColor.value.set(p.core);
@@ -635,23 +689,40 @@ export class StageEngine {
     au.uArchetype.value = archIdx;
     au.uAquatic.value = hm?.aquatic ? 1.0 : 0.0;
     au.uLeftCleanMask.value = this.currentTheme.leftCleanMask ?? 0;
-    au.uGlint0.value.set(hm?.glintX ?? 0.5, hm ? 1 - hm.glintY : 0.5);
-    if (hm?.glint2X !== undefined && hm?.glint2Y !== undefined) {
-      au.uGlint1.value.set(hm.glint2X, 1 - hm.glint2Y);
-      au.uHasGlint2.value = 1.0;
+    au.uExposure.value = hm?.exposure ?? 1.0;
+    au.uShadowLift.value = hm?.shadowLift ?? 0.0;
+    au.uRimBoost.value = hm?.rimBoost ?? 1.0;
+    au.uTierIntensity.value = getThemeIntensityTier(this.currentTheme.level);
+    au.uReducedMotion.value = this.reducedMotion ? 1.0 : 0.0;
+    this.heroMaterial.uniforms.uReducedMotion.value = this.reducedMotion ? 1.0 : 0.0;
+
+    if (useMobile && lmEyes && lmEyes.length > 0) {
+      au.uGlint0.value.set(lmEyes[0].u, 1 - lmEyes[0].y);
+      if (lmEyes.length > 1) {
+        au.uGlint1.value.set(lmEyes[1].u, 1 - lmEyes[1].y);
+        au.uHasGlint2.value = 1.0;
+      } else {
+        au.uHasGlint2.value = 0.0;
+      }
     } else {
-      au.uHasGlint2.value = 0.0;
+      au.uGlint0.value.set(hm?.glintX ?? 0.5, hm ? 1 - hm.glintY : 0.5);
+      if (hm?.glint2X !== undefined && hm?.glint2Y !== undefined) {
+        au.uGlint1.value.set(hm.glint2X, 1 - hm.glint2Y);
+        au.uHasGlint2.value = 1.0;
+      } else {
+        au.uHasGlint2.value = 0.0;
+      }
     }
     au.uAnamorphic.value = hm?.anamorphicFlare ? 1.0 : 0.0;
     au.uMechanicalShutter.value = hm?.mechanicalShutter ? 1.0 : 0.0;
     au.uBlink.value = 0.0;
     au.uIrisOffset.value.set(0, 0);
-    if (hm?.eyes && hm.eyes.length > 0) {
-      const e0 = hm.eyes[0];
+    if (lmEyes && lmEyes.length > 0) {
+      const e0 = lmEyes[0];
       au.uEye0.value.set(e0.u, 1 - e0.y, e0.ax, e0.ay);
       au.uIris0.value.set(e0.irx, e0.iry, e0.tilt, 0);
-      if (hm.eyes.length > 1) {
-        const e1 = hm.eyes[1];
+      if (lmEyes.length > 1) {
+        const e1 = lmEyes[1];
         au.uEye1.value.set(e1.u, 1 - e1.y, e1.ax, e1.ay);
         au.uIris1.value.set(e1.irx, e1.iry, e1.tilt, 0);
       } else {
@@ -696,7 +767,7 @@ export class StageEngine {
       this.proceduralMaterial.uniforms.uRingCount.value = proc.ringCount;
     }
 
-    // Smoke plane ONLY on Ember Coil so all 4K artworks stay crystal-sharp & zero-haze
+    // Smoke plane ONLY on Ember Coil so artwork stays crystal-sharp & zero-haze
     this.smokeMesh.visible = mode === 1;
     this.smokeMaterial.uniforms.uSmokeColor.value.set('#35201C');
     this.smokeMaterial.uniforms.uWarmTint.value.set('#D65B35');
@@ -710,10 +781,27 @@ export class StageEngine {
 
     this.rainLines.visible = style === 'rain';
     this.particlePoints.visible = style !== 'rain';
+    this.syncPlacementUniforms(this.anim.cameraScale);
+  }
+
+  private syncPlacementUniforms(extraScale: number): void {
+    const mode = this.currentTheme.shaderMode;
+    const baseCrop = mode === 3 ? (this.currentTheme.heroMotion?.cropZoom ?? 1.0) : 1.0;
+    const relZoom = Math.max(0.25, extraScale / Math.max(baseCrop, 0.25));
+    const placement = computeImagePlacement(this.currentTheme, this.width, this.height, relZoom);
+
+    this.heroMaterial.uniforms.uPlacementScale.value.set(placement.uvScaleX, placement.uvScaleY);
+    this.heroMaterial.uniforms.uPlacementCenter.value.set(placement.uvCenterX, 1 - placement.uvCenterY);
+    this.heroMaterial.uniforms.uImgAspect.value = placement.imageAspect;
+
+    this.heroArtMaterial.uniforms.uPlacementScale.value.set(placement.uvScaleX, placement.uvScaleY);
+    this.heroArtMaterial.uniforms.uPlacementCenter.value.set(placement.uvCenterX, 1 - placement.uvCenterY);
+    this.heroArtMaterial.uniforms.uImgAspect.value = placement.imageAspect;
   }
 
   private updateLandmarksUniforms(): void {
-    const lm = this.getLandmarks(this.currentTheme, this.isMobileLayout);
+    const placement = computeImagePlacement(this.currentTheme, this.width, this.height, 1.0);
+    const lm = this.getLandmarks(this.currentTheme, placement.usingMobileAsset);
     if (!lm) return;
 
     this.heroMaterial.uniforms.uImgAspect.value = lm.imageAspect;
@@ -721,13 +809,14 @@ export class StageEngine {
     this.heroArtMaterial.uniforms.uImgAspect.value = lm.imageAspect;
     this.heroArtMaterial.uniforms.uFocus.value.set(lm.focusX, 1 - lm.focusY);
 
-    if (lm.eyes.length === 0) return;
-    const e0 = lm.eyes[0];
-    const e1 = lm.eyes[1] || e0;
-    this.heroMaterial.uniforms.uEye0.value.set(e0.u, 1 - e0.y, e0.ax, e0.ay);
-    this.heroMaterial.uniforms.uIris0.value.set(e0.irx, e0.iry, e0.tilt, 0);
-    this.heroMaterial.uniforms.uEye1.value.set(e1.u, 1 - e1.y, e1.ax, e1.ay);
-    this.heroMaterial.uniforms.uIris1.value.set(e1.irx, e1.iry, e1.tilt, 0);
+    if (lm.eyes.length > 0) {
+      const e0 = lm.eyes[0];
+      const e1 = lm.eyes[1] || e0;
+      this.heroMaterial.uniforms.uEye0.value.set(e0.u, 1 - e0.y, e0.ax, e0.ay);
+      this.heroMaterial.uniforms.uIris0.value.set(e0.irx, e0.iry, e0.tilt, 0);
+      this.heroMaterial.uniforms.uEye1.value.set(e1.u, 1 - e1.y, e1.ax, e1.ay);
+      this.heroMaterial.uniforms.uIris1.value.set(e1.irx, e1.iry, e1.tilt, 0);
+    }
 
     if (lm.headCenter) {
       this.heroMaterial.uniforms.uHeadBounds.value.set(
@@ -737,32 +826,14 @@ export class StageEngine {
         lm.headCenter.ry
       );
     }
+    this.syncPlacementUniforms(this.anim.cameraScale);
   }
 
   private imageUvToViewportPx(imgU: number, imgV: number, scale: number): { x: number; y: number } {
-    const lm = this.getLandmarks(this.currentTheme, this.isMobileLayout);
-    if (!lm) return { x: this.width * 0.5, y: this.height * 0.5 };
-    const screenAspect = this.width / Math.max(this.height, 1);
-    const focusYBottom = 1 - lm.focusY;
-    let screenU = 0.5;
-    let screenV = 0.5;
-
-    if (screenAspect > lm.imageAspect) {
-      const s = lm.imageAspect / screenAspect;
-      const cy = Math.min(Math.max(focusYBottom, s * 0.5), 1 - s * 0.5);
-      screenU = (imgU - 0.5) * scale + 0.5;
-      screenV = ((imgV - cy) / s) * scale + 0.5;
-    } else {
-      const s = screenAspect / lm.imageAspect;
-      const cx = Math.min(Math.max(lm.focusX, s * 0.5), 1 - s * 0.5);
-      screenU = ((imgU - cx) / s) * scale + 0.5;
-      screenV = (imgV - 0.5) * scale + 0.5;
-    }
-
-    return {
-      x: screenU * this.width,
-      y: (1 - screenV) * this.height,
-    };
+    const baseCrop = this.currentTheme.shaderMode === 3 ? (this.currentTheme.heroMotion?.cropZoom ?? 1.0) : 1.0;
+    const relZoom = Math.max(0.25, scale / Math.max(baseCrop, 0.25));
+    const placement = computeImagePlacement(this.currentTheme, this.width, this.height, relZoom);
+    return imageUvToScreenPx(placement, imgU, imgV, this.width, this.height);
   }
 
   /** Swap theme assets cleanly under full switch wipe cover */
@@ -882,7 +953,7 @@ export class StageEngine {
       if (startAtFrame02) tl.seek(0.6);
       this.introTl = tl;
     } else if (mode === 3) {
-      // 4K Hero Artworks: 4 tailored, zero-blur GSAP + Three.js choreographies
+      // Hero Artworks: 4 tailored, zero-blur GSAP + Three.js choreographies
       const arch = this.currentTheme.heroMotion?.archetype ?? 'machine';
       const baseScale = this.currentTheme.heroMotion?.cropZoom ?? (this.currentTheme.heroMotion?.tiltDeg ? 1.02 : 1.0);
       const sweepInterval = this.currentTheme.heroMotion?.sweepIntervalSec ?? 9.0;
@@ -1195,8 +1266,14 @@ export class StageEngine {
     this.tongueCooldownUntil = this.elapsedTime + 2.2;
   }
 
+  public setIdleActive(value: boolean): void {
+    this.idleActive = value;
+  }
+
   public setReducedMotion(value: boolean): void {
     this.reducedMotion = value;
+    this.heroMaterial.uniforms.uReducedMotion.value = value ? 1.0 : 0.0;
+    this.heroArtMaterial.uniforms.uReducedMotion.value = value ? 1.0 : 0.0;
     if (value) {
       this.jumpToFinalIntroState();
     } else {
@@ -1217,7 +1294,7 @@ export class StageEngine {
   public resize(): void {
     this.width = Math.max(this.container.clientWidth, 1);
     this.height = Math.max(this.container.clientHeight, 1);
-    const nextMobile = this.width < 768;
+    const nextMobile = this.width < 768 && this.width / this.height <= 0.85;
     this.updatePixelRatio();
     this.heroMaterial.uniforms.uResolution.value.set(this.width, this.height);
     this.heroArtMaterial.uniforms.uResolution.value.set(this.width, this.height);
@@ -1229,6 +1306,7 @@ export class StageEngine {
     if (nextMobile !== this.isMobileLayout) {
       this.isMobileLayout = nextMobile;
       this.updateLandmarksUniforms();
+      this.applyThemeUniforms();
       if (this.currentTheme.shaderMode !== 2) {
         const targetUrl = this.getAssetUrl(this.currentTheme, this.isMobileLayout);
         if (targetUrl && targetUrl !== this.activeAssetUrl) {
@@ -1238,6 +1316,8 @@ export class StageEngine {
           });
         }
       }
+    } else {
+      this.syncPlacementUniforms(this.anim.cameraScale);
     }
     this.renderSingleFrame();
   }
@@ -1273,13 +1353,19 @@ export class StageEngine {
   }
 
   private updateSoftParticles(dt: number, style: ParticleStyle): void {
-    const density = this.particleDensity;
+    const pBoost = this.currentTheme.heroMotion?.particleBoost ?? 1.0;
+    const tier = getThemeIntensityTier(this.currentTheme.level);
+    const density = Math.min(1.0, this.particleDensity * this.perfScale * Math.min(1.15, pBoost));
     const isFalling = style === 'snow' || style === 'petals';
     const isAmbientSlow = style === 'dust' || style === 'mist' || style === 'spores';
     const countBase = this.particles.length - 24;
+    const ptrOffsetX = (this.smoothPointer.x - 0.5) * 0.14;
+    const ptrOffsetY = (this.smoothPointer.y - 0.5) * 0.10;
 
     for (let i = 0; i < this.particles.length; i++) {
       const e = this.particles[i];
+      const depthSpeed = e.depthLayer === 2 ? 1.32 : e.depthLayer === 1 ? 0.92 : 0.58;
+      const depthParallax = e.depthLayer === 2 ? 1.0 : e.depthLayer === 1 ? 0.45 : 0.15;
       if (e.isBurst) {
         if (e.alpha > 0.005) {
           e.life += dt;
@@ -1298,10 +1384,10 @@ export class StageEngine {
           this.particleAlphas[i] = 0;
           continue;
         }
-        const speedScale = style === 'sparks' ? 1.75 : isAmbientSlow ? 0.35 : 0.85;
+        const speedScale = (style === 'sparks' ? 1.75 : isAmbientSlow ? 0.35 : 0.85) * depthSpeed;
         const dirY = isFalling ? -1 : 1;
         e.y += e.vy * speedScale * dirY * dt;
-        const swayAmp = style === 'petals' ? 0.095 : style === 'snow' ? 0.045 : 0.022;
+        const swayAmp = (style === 'petals' ? 0.095 : style === 'snow' ? 0.045 : 0.022) * depthSpeed;
         e.x += Math.sin(this.elapsedTime * 0.9 + i * 1.7) * swayAmp * dt;
 
         // Swirl gently toward hovered panel
@@ -1324,10 +1410,11 @@ export class StageEngine {
 
         const fadeIn = Math.min(1, e.life / 0.6);
         const fadeOut = isFalling ? Math.min(1, (e.y + 1.15) * 2.5) : Math.min(1, (1.15 - e.y) * 2.5);
-        const lightScale = this.currentTheme.isLight ? 0.78 : 1.22;
+        const layerAlpha = e.depthLayer === 2 ? 1.0 : e.depthLayer === 1 ? 0.76 : 0.48;
+        const lightScale = (this.currentTheme.isLight ? 0.78 : 1.22) * Math.min(1.45, pBoost * (0.72 + tier * 0.26));
         e.alpha = Math.max(
           0,
-          fadeIn * fadeOut * (0.48 + 0.32 * Math.sin(this.elapsedTime * 2.4 + i)) * lightScale
+          fadeIn * fadeOut * layerAlpha * (0.48 + 0.32 * Math.sin(this.elapsedTime * 2.4 + i)) * lightScale
         );
         if (style === 'petals' || style === 'mist') {
           this.particleSizes[i] = e.size * (style === 'mist' ? 2.5 : 1.85);
@@ -1338,8 +1425,8 @@ export class StageEngine {
         }
       }
 
-      this.particlePositions[i * 3] = e.x;
-      this.particlePositions[i * 3 + 1] = e.y;
+      this.particlePositions[i * 3] = e.x + (e.isBurst ? 0 : ptrOffsetX * depthParallax);
+      this.particlePositions[i * 3 + 1] = e.y + (e.isBurst ? 0 : ptrOffsetY * depthParallax);
       this.particlePositions[i * 3 + 2] = 0;
       if (e.isBurst) this.particleSizes[i] = e.size;
       this.particleAlphas[i] = e.alpha;
@@ -1429,7 +1516,31 @@ export class StageEngine {
         this.proceduralMaterial.uniforms.uParallax.value.set(0, 0);
       }
 
-      // Breathing cycle
+      // Adaptive FPS governor (Section 8): lowers particle density if FPS dips, recovers smoothly
+      if (!this.isSoftwareGl) {
+        this.fpsWindowMs += dt * 1000;
+        this.fpsFrames++;
+        if (this.fpsWindowMs >= 1500) {
+          const avgFps = (this.fpsFrames * 1000) / this.fpsWindowMs;
+          const minTarget = this.isMobileLayout ? 24 : 42;
+          if (avgFps < minTarget && this.perfScale > 0.45) {
+            this.perfScale = Math.max(0.45, this.perfScale - 0.15);
+          } else if (avgFps > minTarget + 12 && this.perfScale < 1.0) {
+            this.perfScale = Math.min(1.0, this.perfScale + 0.08);
+          }
+          this.fpsWindowMs = 0;
+          this.fpsFrames = 0;
+        }
+      }
+
+      // Smooth 20s idle cinematic camera drift (Section 6)
+      const idleTarget = this.idleActive && !this.reducedMotion ? 1.0 : 0.0;
+      this.smoothIdleDrift += (idleTarget - this.smoothIdleDrift) * Math.min(1, dt * 1.4);
+      const driftX = Math.sin(this.elapsedTime * 0.22) * 0.012 * this.smoothIdleDrift;
+      const driftY = Math.cos(this.elapsedTime * 0.18) * 0.008 * this.smoothIdleDrift;
+      const driftZoom = Math.sin(this.elapsedTime * 0.15) * 0.018 * this.smoothIdleDrift;
+
+      // Breathing cycle + idle drift synchronized through computeImagePlacement()
       const breath =
         !this.reducedMotion && this.phase === 'idle'
           ? (Math.sin((this.elapsedTime / this.currentTheme.idle.breathCycleSec) * Math.PI * 2) * 0.5 + 0.5) *
@@ -1438,6 +1549,18 @@ export class StageEngine {
       this.heroMaterial.uniforms.uBreath.value = breath;
       this.heroArtMaterial.uniforms.uBreath.value = breath;
       this.proceduralMaterial.uniforms.uBreath.value = breath;
+      this.heroMaterial.uniforms.uIdleDrift.value = this.smoothIdleDrift;
+
+      const totalScale = this.anim.cameraScale * (1.0 + breath + driftZoom);
+      if (this.currentTheme.shaderMode === 0 || this.currentTheme.shaderMode === 1 || this.currentTheme.shaderMode === 3) {
+        this.syncPlacementUniforms(totalScale);
+        if (this.smoothIdleDrift > 0.005) {
+          this.heroMaterial.uniforms.uPlacementCenter.value.x += driftX;
+          this.heroMaterial.uniforms.uPlacementCenter.value.y += driftY;
+          this.heroArtMaterial.uniforms.uPlacementCenter.value.x += driftX;
+          this.heroArtMaterial.uniforms.uPlacementCenter.value.y += driftY;
+        }
+      }
 
       // Click ripple progression
       if (this.rippleActive) {
@@ -1549,7 +1672,7 @@ export class StageEngine {
         }
       }
 
-      // Universal 4K Hero Artworks (Mode 3): periodic rim sweep, rigid camera lean, proximity glint boost
+      // Universal Hero Artworks (Mode 3): periodic rim sweep, rigid camera lean, proximity glint boost
       if (this.currentTheme.shaderMode === 3) {
         const hm = this.currentTheme.heroMotion;
         const au = this.heroArtMaterial.uniforms;

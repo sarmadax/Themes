@@ -29,6 +29,7 @@ export const blueGazeTheme: ThemeConfig = {
       imageAspect: 16 / 9,
       focusX: 0.5,
       focusY: 0.44,
+      safeBox: { x: 0.14, y: 0.24, w: 0.72, h: 0.48 },
       eyes: [
         { u: 0.304, y: 0.474, ax: 0.088, ay: 0.056, irx: 0.044, iry: 0.068, tilt: 0.04 },
         { u: 0.694, y: 0.474, ax: 0.089, ay: 0.056, irx: 0.044, iry: 0.068, tilt: -0.04 },
@@ -38,6 +39,7 @@ export const blueGazeTheme: ThemeConfig = {
       imageAspect: 9 / 16,
       focusX: 0.52,
       focusY: 0.28,
+      safeBox: { x: 0.08, y: 0.14, w: 0.86, h: 0.38 },
       eyes: [
         { u: 0.352, y: 0.351, ax: 0.14, ay: 0.04, irx: 0.069, iry: 0.036, tilt: 0.04 },
         { u: 0.785, y: 0.339, ax: 0.118, ay: 0.036, irx: 0.061, iry: 0.032, tilt: -0.06 },

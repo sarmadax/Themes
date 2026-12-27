@@ -68,6 +68,7 @@ const TOPBAR_ACTION_ICONS = [
 
 interface InteractivePanelProps {
   isMenLayout: boolean;
+  reducedMotion?: boolean;
   className?: string;
   style?: React.CSSProperties;
   ariaLabel: string;
@@ -79,6 +80,7 @@ interface InteractivePanelProps {
 
 function InteractiveGlassPanel({
   isMenLayout,
+  reducedMotion = false,
   className = '',
   style,
   ariaLabel,
@@ -95,14 +97,24 @@ function InteractiveGlassPanel({
     (e: React.PointerEvent<HTMLDivElement>) => {
       const el = e.currentTarget;
       const rect = el.getBoundingClientRect();
-      el.style.setProperty('--mx', `${e.clientX - rect.left}px`);
-      el.style.setProperty('--my', `${e.clientY - rect.top}px`);
+      const lx = e.clientX - rect.left;
+      const ly = e.clientY - rect.top;
+      el.style.setProperty('--mx', `${lx}px`);
+      el.style.setProperty('--my', `${ly}px`);
       el.style.setProperty('--hover-opacity', '1');
+      if (!reducedMotion && rect.width > 0 && rect.height > 0) {
+        // Max 3 degrees of tilt (Section 6)
+        const nx = (lx / rect.width) * 2 - 1;
+        const ny = (ly / rect.height) * 2 - 1;
+        const rotY = (nx * 2.6).toFixed(2);
+        const rotX = (-ny * 2.6).toFixed(2);
+        el.style.transform = `perspective(900px) rotateX(${rotX}deg) rotateY(${rotY}deg) translate3d(0, -1px, 0)`;
+      }
       if (!isMenLayout && onAttract) {
         onAttract(e.clientX / Math.max(window.innerWidth, 1), e.clientY / Math.max(window.innerHeight, 1));
       }
     },
-    [isMenLayout, onAttract]
+    [isMenLayout, onAttract, reducedMotion]
   );
 
   const handlePointerEnter = useCallback(
@@ -116,20 +128,25 @@ function InteractiveGlassPanel({
           x: e.clientX - rect.left,
           y: e.clientY - rect.top,
         });
-      } else {
+      }
+      if (!reducedMotion) {
         setTracing(false);
         requestAnimationFrame(() => setTracing(true));
       }
     },
-    [isMenLayout]
+    [isMenLayout, reducedMotion]
   );
 
   const handlePointerLeave = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
-      e.currentTarget.style.setProperty('--hover-opacity', '0');
+      const el = e.currentTarget;
+      el.style.setProperty('--hover-opacity', '0');
+      if (!reducedMotion) {
+        el.style.transform = '';
+      }
       onLeave?.();
     },
-    [onLeave]
+    [onLeave, reducedMotion]
   );
 
   const handleKeyDown = useCallback((e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -176,13 +193,11 @@ function InteractiveGlassPanel({
         </div>
       )}
 
-      {!isMenLayout && (
-        <div
-          aria-hidden="true"
-          className={`ap-ember-border-trace ${tracing ? 'is-tracing' : ''}`}
-          onAnimationEnd={() => setTracing(false)}
-        />
-      )}
+      <div
+        aria-hidden="true"
+        className={`ap-ember-border-trace ${tracing ? 'is-tracing' : ''}`}
+        onAnimationEnd={() => setTracing(false)}
+      />
 
       {children}
     </div>
@@ -428,12 +443,13 @@ export function GlassUI({
             <div className="grid grid-cols-2 gap-4">
               <InteractiveGlassPanel
                 isMenLayout={true}
+                reducedMotion={reducedMotion}
                 ariaLabel="Primary surface left"
                 glassSweep={reveal.glassSweep}
                 className="ap-glass-large"
                 style={{
                   borderRadius: '8px',
-                  blockSize: 'clamp(150px, 21vh, 210px)',
+                  blockSize: 'clamp(150px, 21dvh, 210px)',
                   opacity: reveal.panelLeft ? 1 : 0,
                   transform: reveal.panelLeft ? 'translate3d(0, 0, 0)' : 'translate3d(0, 20px, 0)',
                   backdropFilter: reveal.panelLeft ? 'blur(20px) saturate(1.18)' : 'blur(0px)',
@@ -444,12 +460,13 @@ export function GlassUI({
 
               <InteractiveGlassPanel
                 isMenLayout={true}
+                reducedMotion={reducedMotion}
                 ariaLabel="Primary surface right"
                 glassSweep={reveal.glassSweep}
                 className="ap-glass-large"
                 style={{
                   borderRadius: '8px',
-                  blockSize: 'clamp(150px, 21vh, 210px)',
+                  blockSize: 'clamp(150px, 21dvh, 210px)',
                   opacity: reveal.panelRight ? 1 : 0,
                   transform: reveal.panelRight ? 'translate3d(0, 0, 0)' : 'translate3d(0, 20px, 0)',
                   backdropFilter: reveal.panelRight ? 'blur(20px) saturate(1.18)' : 'blur(0px)',
@@ -462,12 +479,13 @@ export function GlassUI({
 
             <InteractiveGlassPanel
               isMenLayout={true}
+              reducedMotion={reducedMotion}
               ariaLabel="Lower summary strip"
               glassSweep={reveal.glassSweep}
               className="ap-glass-large"
               style={{
                 borderRadius: '8px',
-                blockSize: 'clamp(52px, 7.2vh, 72px)',
+                blockSize: 'clamp(52px, 7.2dvh, 72px)',
                 opacity: reveal.bottomStrip ? 1 : 0,
                 transform: reveal.bottomStrip ? 'translate3d(0, 0, 0)' : 'translate3d(0, 20px, 0)',
                 backdropFilter: reveal.bottomStrip ? 'blur(20px) saturate(1.18)' : 'blur(0px)',
@@ -536,38 +554,41 @@ export function GlassUI({
           </div>
         </div>
 
-        {/* MOBILE (< 768px) */}
-        <div className="flex md:hidden flex-col justify-between w-full h-full p-3.5 pb-4">
+        {/* MOBILE (< 768px): subject takes upper 55%, glass panels stack cleanly below with safe-area insets */}
+        <div className="flex md:hidden flex-col justify-between w-full h-[100dvh] ap-safe-top ap-safe-bottom ap-safe-x">
           <div className="flex items-center justify-between">
             <div className="ap-glass ap-glass-topbar pointer-events-auto px-3 py-1.5 rounded-full">
               {switcherControls}
             </div>
           </div>
 
-          <div className="flex flex-col gap-2.5 mt-auto">
-            <div className="grid grid-cols-2 gap-2.5">
+          <div className="flex flex-col gap-2 mt-auto max-h-[40dvh]">
+            <div className="grid grid-cols-2 gap-2">
               <InteractiveGlassPanel
                 isMenLayout={true}
+                reducedMotion={reducedMotion}
                 ariaLabel="Mobile surface upper left"
-                className="ap-glass-large rounded-lg h-24"
+                className="ap-glass-large rounded-lg h-20"
                 style={{ opacity: reveal.panelLeft ? 1 : 0 }}
               />
               <InteractiveGlassPanel
                 isMenLayout={true}
+                reducedMotion={reducedMotion}
                 ariaLabel="Mobile surface upper right"
-                className="ap-glass-large rounded-lg h-24"
+                className="ap-glass-large rounded-lg h-20"
                 style={{ opacity: reveal.panelRight ? 1 : 0 }}
               />
             </div>
             <InteractiveGlassPanel
               isMenLayout={true}
+              reducedMotion={reducedMotion}
               ariaLabel="Mobile surface lower"
-              className="ap-glass-large rounded-lg h-16"
+              className="ap-glass-large rounded-lg h-12"
               style={{ opacity: reveal.bottomStrip ? 1 : 0 }}
             />
             <nav
               aria-label="Mobile navigation dock"
-              className="ap-glass ap-glass-sidebar pointer-events-auto rounded-full flex items-center justify-around px-2 h-14"
+              className="ap-glass ap-glass-sidebar pointer-events-auto rounded-full flex items-center justify-around px-2 h-13"
               style={{ opacity: reveal.sidebar ? 1 : 0 }}
             >
               {SIDEBAR_ICONS.map(({ id, Icon, label }, idx) => (
@@ -578,9 +599,9 @@ export function GlassUI({
                   aria-pressed={activeNav === idx}
                   onClick={() => setActiveNav(idx)}
                   className={`ap-icon-btn rounded-full ${activeNav === idx ? 'is-active' : ''}`}
-                  style={{ inlineSize: '42px', blockSize: '42px' }}
+                  style={{ inlineSize: '40px', blockSize: '40px' }}
                 >
-                  <Icon size={17} strokeWidth={1.5} />
+                  <Icon size={17} strokeWidth={1.6} />
                 </button>
               ))}
             </nav>
@@ -598,12 +619,12 @@ export function GlassUI({
     >
       {/* DESKTOP (lg >= 1024px) */}
       <div className="hidden lg:block w-full h-full relative">
-        {/* Floating switcher controls — NO top bar enclosure */}
+        {/* Floating switcher pill — guarantees >= 3:1 icon contrast on light & busy backgrounds */}
         <div
-          className="pointer-events-auto absolute z-30"
+          className="ap-glass ap-glass-topbar pointer-events-auto absolute z-30 px-2.5 py-1.5 rounded-full"
           style={{
             insetInlineStart: '28px',
-            insetBlockStart: '24px',
+            insetBlockStart: '22px',
           }}
         >
           {switcherControls}
@@ -611,13 +632,14 @@ export function GlassUI({
 
         <InteractiveGlassPanel
           isMenLayout={false}
+          reducedMotion={reducedMotion}
           ariaLabel="Floating circular surface"
           className="ap-glass-small absolute"
           onAttract={onPanelAttract}
           onLeave={onPanelLeave}
           style={{
             insetInlineStart: 'clamp(286px, 23vw, 354px)',
-            insetBlockStart: 'clamp(44px, 7vh, 72px)',
+            insetBlockStart: 'clamp(44px, 7dvh, 72px)',
             inlineSize: 'clamp(82px, 6.8vw, 102px)',
             blockSize: 'clamp(82px, 6.8vw, 102px)',
             borderRadius: '9999px',
@@ -731,20 +753,24 @@ export function GlassUI({
       </div>
 
       {/* TABLET (768px to 1023px) */}
-      <div className="hidden md:flex lg:hidden flex-col justify-between w-full h-full p-4">
-        <div className="pointer-events-auto self-start">{switcherControls}</div>
+      <div className="hidden md:flex lg:hidden flex-col justify-between w-full h-[100dvh] ap-safe-top ap-safe-bottom ap-safe-x">
+        <div className="ap-glass ap-glass-topbar pointer-events-auto self-start px-3 py-1.5 rounded-full">
+          {switcherControls}
+        </div>
         <div className="flex flex-col gap-3 mt-auto">
           <div className="grid grid-cols-2 gap-3">
             <InteractiveGlassPanel
               isMenLayout={false}
+              reducedMotion={reducedMotion}
               ariaLabel="Tablet organic surface left"
-              className="ap-glass-large h-36"
+              className="ap-glass-large h-32"
               style={{ borderRadius: '28px', opacity: reveal.tallPanel ? 1 : 0 }}
             />
             <InteractiveGlassPanel
               isMenLayout={false}
+              reducedMotion={reducedMotion}
               ariaLabel="Tablet organic surface right"
-              className="ap-glass-small h-36"
+              className="ap-glass-small h-32"
               style={{ borderRadius: '28px', opacity: reveal.stackPanels ? 1 : 0 }}
             />
           </div>
@@ -763,41 +789,46 @@ export function GlassUI({
                 className={`ap-icon-btn rounded-full ${activeNav === idx ? 'is-active' : ''}`}
                 style={{ inlineSize: '42px', blockSize: '42px' }}
               >
-                <Icon size={18} strokeWidth={1.5} />
+                <Icon size={18} strokeWidth={1.6} />
               </button>
             ))}
           </nav>
         </div>
       </div>
 
-      {/* MOBILE (< 768px) */}
-      <div className="flex md:hidden flex-col justify-between w-full h-full p-3.5 pb-4">
-        <div className="pointer-events-auto self-start">{switcherControls}</div>
+      {/* MOBILE (< 768px): subject takes upper 55%, glass panels stack cleanly below with safe-area insets */}
+      <div className="flex md:hidden flex-col justify-between w-full h-[100dvh] ap-safe-top ap-safe-bottom ap-safe-x">
+        <div className="ap-glass ap-glass-topbar pointer-events-auto self-start px-3 py-1.5 rounded-full">
+          {switcherControls}
+        </div>
 
-        <div className="flex flex-col gap-2.5 mt-auto">
-          <div className="grid grid-cols-[1fr_76px] gap-2.5 items-end">
+        <div className="flex flex-col gap-2 mt-auto max-h-[40dvh]">
+          <div className="grid grid-cols-[1fr_72px] gap-2 items-end">
             <InteractiveGlassPanel
               isMenLayout={false}
+              reducedMotion={reducedMotion}
               ariaLabel="Mobile tall organic surface"
-              className="ap-glass-large h-24"
+              className="ap-glass-large h-20"
               style={{ borderRadius: '24px', opacity: reveal.tallPanel ? 1 : 0 }}
             />
             <InteractiveGlassPanel
               isMenLayout={false}
+              reducedMotion={reducedMotion}
               ariaLabel="Mobile round floating surface"
-              className="ap-glass-small h-[76px] w-[76px]"
+              className="ap-glass-small h-[72px] w-[72px]"
               style={{ borderRadius: '9999px', opacity: reveal.roundPanel ? 1 : 0 }}
             />
           </div>
           <InteractiveGlassPanel
             isMenLayout={false}
+            reducedMotion={reducedMotion}
             ariaLabel="Mobile secondary organic surface"
-            className="ap-glass-small h-16"
+            className="ap-glass-small h-12"
             style={{ borderRadius: '24px', opacity: reveal.stackPanels ? 1 : 0 }}
           />
           <nav
             aria-label="Mobile floating dock"
-            className="ap-glass ap-glass-sidebar pointer-events-auto rounded-full flex items-center justify-around px-2 h-14"
+            className="ap-glass ap-glass-sidebar pointer-events-auto rounded-full flex items-center justify-around px-2 h-13"
             style={{ opacity: reveal.dock ? 1 : 0 }}
           >
             {SIDEBAR_ICONS.map(({ id, Icon, label }, idx) => (
@@ -808,9 +839,9 @@ export function GlassUI({
                 aria-pressed={activeNav === idx}
                 onClick={() => setActiveNav(idx)}
                 className={`ap-icon-btn rounded-full ${activeNav === idx ? 'is-active' : ''}`}
-                style={{ inlineSize: '42px', blockSize: '42px' }}
+                style={{ inlineSize: '40px', blockSize: '40px' }}
               >
-                <Icon size={17} strokeWidth={1.5} />
+                <Icon size={17} strokeWidth={1.6} />
               </button>
             ))}
           </nav>

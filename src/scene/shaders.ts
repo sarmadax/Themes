@@ -83,24 +83,14 @@ export const heroFragmentShader = /* glsl */ `
     return vec2(c * p.x - s * p.y, s * p.x + c * p.y);
   }
 
-  vec2 coverUv(vec2 screenUv, float scale) {
-    float screenAspect = uResolution.x / max(uResolution.y, 1.0);
-    vec2 centered = (screenUv - 0.5) / max(scale, 0.25) + 0.5;
-    vec2 uv = centered;
-    if (screenAspect > uImgAspect) {
-      float s = uImgAspect / screenAspect;
-      float minF = s * 0.5;
-      float maxF = 1.0 - s * 0.5;
-      float cy = clamp(uFocus.y, minF, maxF);
-      uv.y = (centered.y - 0.5) * s + cy;
-    } else {
-      float s = screenAspect / uImgAspect;
-      float minF = s * 0.5;
-      float maxF = 1.0 - s * 0.5;
-      float cx = clamp(uFocus.x, minF, maxF);
-      uv.x = (centered.x - 0.5) * s + cx;
-    }
-    return uv;
+  // Unified placement uniforms from computeImagePlacement()
+  uniform vec2 uPlacementScale;
+  uniform vec2 uPlacementCenter;
+  uniform float uReducedMotion;
+  uniform float uIdleDrift;
+
+  vec2 coverUv(vec2 screenUv, float _scale) {
+    return (screenUv - 0.5) * uPlacementScale + uPlacementCenter;
   }
 
   // Soft depth estimation for 2.5D parallax (clamped so edges never tear)
@@ -378,18 +368,28 @@ export const heroFragmentShader = /* glsl */ `
       color = mix(darkBase, graded, clamp(silReveal, 0.0, 1.0));
     }
 
-    // Soft vignette to blend edges cleanly into base color when scale < 1.0
+    // Extended blurred palette-graded fill when imageUv lies outside [0, 1] (never stretches, never hard black bar!)
     if (outOfBounds > 0.5) {
-      color = uBaseColor;
+      vec2 clampedEdge = clamp(baseUv, 0.002, 0.998);
+      vec3 ext = sampleSoftBlur(clampedEdge, 2.2);
+      ext = mix(uBaseColor, ext * 0.62 + uDeepColor * 0.30, 0.55);
+      float edgeDist = max(max(-baseUv.x, baseUv.x - 1.0), max(-baseUv.y, baseUv.y - 1.0));
+      color = mix(ext, uBaseColor, smoothstep(0.0, 0.45, edgeDist));
     } else {
-      float edgeFade = smoothstep(0.0, 0.025, baseUv.x) * smoothstep(1.0, 0.975, baseUv.x)
-                     * smoothstep(0.0, 0.025, baseUv.y) * smoothstep(1.0, 0.975, baseUv.y);
-      color = mix(uBaseColor, color, edgeFade);
+      float edgeFade = smoothstep(0.0, 0.032, baseUv.x) * smoothstep(1.0, 0.968, baseUv.x)
+                     * smoothstep(0.0, 0.032, baseUv.y) * smoothstep(1.0, 0.968, baseUv.y);
+      if (edgeFade < 0.999) {
+        vec3 ext = sampleSoftBlur(clamp(baseUv, 0.002, 0.998), 1.8);
+        ext = mix(uBaseColor, ext * 0.62 + uDeepColor * 0.30, 0.55);
+        color = mix(ext, color, edgeFade);
+      }
     }
 
-    // Gentle global vignette locked to palette base color
-    float vig = 1.0 - smoothstep(0.45, 1.12, length((vUv - vec2(0.5)) * vec2(1.18, 1.05)));
-    color = mix(uBaseColor, color, 0.72 + 0.28 * vig);
+    // Subtle film grain + palette-locked vignette (Section 6)
+    float grain = (hash21(gl_FragCoord.xy + fract(uTime * 17.0) * 91.0) - 0.5) * (uReducedMotion > 0.5 ? 0.0 : 0.022);
+    color += vec3(grain);
+    float vig = 1.0 - smoothstep(0.45, 1.14, length((vUv - vec2(0.5)) * vec2(1.18, 1.05)));
+    color = mix(uBaseColor, color, 0.74 + 0.26 * vig);
 
     gl_FragColor = vec4(color, 1.0);
   }
@@ -531,6 +531,14 @@ export const heroArtFragmentShader = /* glsl */ `
   uniform float uLeftCleanMask; // Optional smooth left negative-space veil
   uniform vec2 uRipplePos;
   uniform float uRippleProgress;
+  // Unified placement + Section 6/10 upgrades
+  uniform vec2 uPlacementScale;
+  uniform vec2 uPlacementCenter;
+  uniform float uReducedMotion;
+  uniform float uExposure;       // Per-theme exposure lift (1.0 default, higher for W20/M20/W13)
+  uniform float uShadowLift;     // Per-theme shadow floor lift (0.0 default)
+  uniform float uRimBoost;       // Per-theme rim intensity boost (1.0 default)
+  uniform float uTierIntensity;  // Level tier multiplier (1-7 calm, 8-15 richer, 16-19 strong, 20 showpiece)
 
   float h21Art(vec2 p) {
     p = fract(p * vec2(123.34, 456.21));
@@ -555,26 +563,29 @@ export const heroArtFragmentShader = /* glsl */ `
     return vec2(c * p.x - s * p.y, s * p.x + c * p.y);
   }
 
-  vec2 coverUv(vec2 screenUv, float scale) {
-    float screenAspect = uResolution.x / max(uResolution.y, 1.0);
-    // Rigid micro-rotation around center inside slight safety zoom (zero distortion)
+  vec2 coverUv(vec2 screenUv, float _scale) {
     vec2 local = screenUv - 0.5;
     if (abs(uCameraTilt) > 0.0001) {
+      float screenAspect = uResolution.x / max(uResolution.y, 1.0);
       vec2 asp = vec2(screenAspect, 1.0);
       local = rot2(local * asp, uCameraTilt) / asp;
     }
-    vec2 centered = local / max(scale, 0.25) + 0.5;
-    vec2 uv = centered;
-    if (screenAspect > uImgAspect) {
-      float s = uImgAspect / screenAspect;
-      float cy = clamp(uFocus.y, s * 0.5, 1.0 - s * 0.5);
-      uv.y = (centered.y - 0.5) * s + cy;
-    } else {
-      float s = screenAspect / uImgAspect;
-      float cx = clamp(uFocus.x, s * 0.5, 1.0 - s * 0.5);
-      uv.x = (centered.x - 0.5) * s + cx;
-    }
-    return uv;
+    return local * uPlacementScale + uPlacementCenter;
+  }
+
+  vec3 sampleBlurredEdge(vec2 uv) {
+    vec2 c = clamp(uv, 0.004, 0.996);
+    vec2 r = vec2(0.018, 0.018 * uImgAspect);
+    vec3 acc = texture2D(uMap, c).rgb * 0.24;
+    acc += texture2D(uMap, clamp(c + vec2(r.x, 0.0), 0.004, 0.996)).rgb * 0.14;
+    acc += texture2D(uMap, clamp(c - vec2(r.x, 0.0), 0.004, 0.996)).rgb * 0.14;
+    acc += texture2D(uMap, clamp(c + vec2(0.0, r.y), 0.004, 0.996)).rgb * 0.14;
+    acc += texture2D(uMap, clamp(c - vec2(0.0, r.y), 0.004, 0.996)).rgb * 0.14;
+    acc += texture2D(uMap, clamp(c + r * 1.4, 0.004, 0.996)).rgb * 0.05;
+    acc += texture2D(uMap, clamp(c - r * 1.4, 0.004, 0.996)).rgb * 0.05;
+    acc += texture2D(uMap, clamp(c + vec2(r.x, -r.y) * 1.4, 0.004, 0.996)).rgb * 0.05;
+    acc += texture2D(uMap, clamp(c + vec2(-r.x, r.y) * 1.4, 0.004, 0.996)).rgb * 0.05;
+    return acc;
   }
 
   float lum(vec3 c) {
@@ -632,11 +643,16 @@ export const heroArtFragmentShader = /* glsl */ `
   void main() {
     float scale = uCameraScale * (1.0 + uBreath);
     vec2 baseUv = coverUv(vUv, scale);
+    bool outsideImg = baseUv.x < 0.0 || baseUv.x > 1.0 || baseUv.y < 0.0 || baseUv.y > 1.0;
 
-    // Smooth clean 2.5D depth parallax (clamped so straight lines stay crisp!)
-    float lumaEst = lum(texture2D(uMap, clamp(baseUv, 0.002, 0.998)).rgb);
-    float centerBoost = 1.0 - smoothstep(0.22, 0.85, length((baseUv - uFocus) * vec2(0.95, 1.15)));
-    float depth = clamp(0.18 + centerBoost * 0.50 + lumaEst * 0.18, 0.0, 1.0);
+    // Multi-scale depth estimate (safe-box center + local relief edge gradient, clamped small so edges never tear!)
+    vec2 safeBaseUv = clamp(baseUv, 0.002, 0.998);
+    float lumaEst = lum(texture2D(uMap, safeBaseUv).rgb);
+    float lumaR = lum(texture2D(uMap, clamp(safeBaseUv + vec2(0.008, 0.0), 0.002, 0.998)).rgb);
+    float lumaU = lum(texture2D(uMap, clamp(safeBaseUv + vec2(0.0, 0.008), 0.002, 0.998)).rgb);
+    float relief = clamp(abs(lumaR - lumaEst) + abs(lumaU - lumaEst), 0.0, 0.45);
+    float centerBoost = 1.0 - smoothstep(0.22, 0.85, length((safeBaseUv - uFocus) * vec2(0.95, 1.15)));
+    float depth = clamp(0.16 + centerBoost * 0.50 + lumaEst * 0.16 + relief * 0.24, 0.0, 1.0);
 
     vec2 uv = baseUv + uParallax * (depth - 0.34);
 
@@ -694,12 +710,21 @@ export const heroArtFragmentShader = /* glsl */ `
 
     float luma = lum(color);
 
+    // Section 10 exposure / shadow lift for very dark showpieces (W20, M20, W13)
+    if (uIsLight < 0.5) {
+      color = color * max(uExposure, 1.0);
+      if (uShadowLift > 0.001) {
+        color += mix(uDeepColor, uCoreColor, 0.42) * uShadowLift * (1.0 - smoothstep(0.0, 0.42, luma));
+      }
+      luma = lum(color);
+    }
+
     // Polarity-aware subtle palette lock (preserves crisp studio contrast!)
     if (uIsLight > 0.5) {
       color = mix(color, color * 0.96 + uLightColor * 0.05, smoothstep(0.76, 1.0, luma));
     } else {
-      color = mix(uBaseColor, color, smoothstep(0.0, 0.14, luma + 0.05));
-      color = mix(color, color * 0.95 + uLightColor * 0.06, smoothstep(0.74, 1.0, luma));
+      color = mix(uBaseColor, color, smoothstep(0.0, 0.12, luma + 0.05 + uShadowLift * 0.8));
+      color = mix(color, color * 0.96 + uLightColor * 0.07, smoothstep(0.72, 1.0, luma));
     }
 
     // Optional clean left negative-space veil (keeps glass panels clear)
@@ -750,7 +775,16 @@ export const heroArtFragmentShader = /* glsl */ `
         ? sweepBand * (0.18 + smoothstep(0.45, 0.92, luma) * 0.28)
         : sweepBand * (edge * edgeGain + smoothstep(0.50, 0.98, luma) * 0.30);
       float lightScale = uIsLight > 0.5 ? 0.58 : 1.0;
-      color += mix(uCoreColor, uLightColor, 0.78) * sheen * uRimIntensity * lightScale;
+      color += mix(uCoreColor, uLightColor, 0.78) * sheen * uRimIntensity * lightScale * max(uRimBoost, 1.0) * uTierIntensity;
+    }
+
+    // Subtle persistent contour rim light for dark showpieces (W20, M20, W13)
+    if (uRimBoost > 1.05 && uIsLight < 0.5) {
+      vec2 re = vec2(0.0024, 0.0024 * uImgAspect);
+      float rx = lum(texture2D(uMap, clamp(uv + vec2(re.x, 0.0), 0.001, 0.999)).rgb) - luma;
+      float ry = lum(texture2D(uMap, clamp(uv + vec2(0.0, re.y), 0.001, 0.999)).rgb) - luma;
+      float cEdge = smoothstep(0.025, 0.16, length(vec2(rx, ry)));
+      color += mix(uCoreColor, uLightColor, 0.68) * cEdge * (uRimBoost - 1.0) * 0.55;
     }
 
     // Apply physical blinking eyelids / mechanical shutter on top of irises
@@ -775,17 +809,21 @@ export const heroArtFragmentShader = /* glsl */ `
     color += mix(uCoreColor, uLightColor, 0.65) * glintMask * focalAmp;
     color += uLightColor * (coreDot0 + coreDot1) * (uFocusGlow * 0.30 * breathPulse + uFocusBoost * 0.42) * (uIsLight > 0.5 ? 0.35 : 1.0) * (uEye0.z > 0.001 ? eyeOpenFactor : 1.0);
 
-    // Crisp horizontal anamorphic headlight/optical lens flare streak
-    if (uAnamorphic > 0.5) {
-      float flareVis = (uFocusGlow * (0.45 + 0.55 * pow(max(sin(uTime * 0.95), 0.0), 4.0)) + uFocusBoost * 0.95) * (uEye0.z > 0.001 ? eyeOpenFactor : 1.0);
-      vec2 df0 = uv - (uGlint0 + ptrShift * 0.5);
-      float streak0 = exp(-pow(df0.x / 0.16, 2.0)) * exp(-pow(df0.y / 0.0065, 2.0));
-      float streak1 = 0.0;
-      if (uHasGlint2 > 0.5) {
-        vec2 df1 = uv - (uGlint1 + ptrShift * 0.5);
-        streak1 = exp(-pow(df1.x / 0.16, 2.0)) * exp(-pow(df1.y / 0.0065, 2.0));
+    // Section 10 fix: Horizontal anamorphic lens flare ONLY as a moving pulse (completely hidden in still/reduced-motion state!)
+    if (uAnamorphic > 0.5 && uReducedMotion < 0.5) {
+      float movingPulse = pow(max(sin(uTime * 1.15 - 0.8), 0.0), 8.0);
+      float flareVis = (uFocusGlow * movingPulse * 0.68 + uFocusBoost * 0.62) * (uEye0.z > 0.001 ? eyeOpenFactor : 1.0);
+      if (flareVis > 0.01) {
+        float sweepShift = sin(uTime * 1.15) * 0.04;
+        vec2 df0 = uv - (uGlint0 + ptrShift * 0.5 + vec2(sweepShift, 0.0));
+        float streak0 = exp(-pow(df0.x / 0.13, 2.0)) * exp(-pow(df0.y / 0.0085, 2.0));
+        float streak1 = 0.0;
+        if (uHasGlint2 > 0.5) {
+          vec2 df1 = uv - (uGlint1 + ptrShift * 0.5 + vec2(sweepShift, 0.0));
+          streak1 = exp(-pow(df1.x / 0.13, 2.0)) * exp(-pow(df1.y / 0.0085, 2.0));
+        }
+        color += mix(uCoreColor, uLightColor, 0.85) * (streak0 + streak1) * flareVis * (uArchetype == 0 ? 0.52 : 0.34);
       }
-      color += mix(uCoreColor, uLightColor, 0.85) * (streak0 + streak1) * flareVis * 0.55;
     }
 
     // Opening radial ignition pulse ring (like Blue Gaze A05)
@@ -828,15 +866,40 @@ export const heroArtFragmentShader = /* glsl */ `
       color += mix(uCoreColor, uLightColor, 0.75) * skyGlow * uLightning * 0.34;
     }
 
-    // Clean wide cursor-tracking studio softbox light (zero jagged pixel noise!)
+    // Cursor detail light that reveals local edge/surface texture under pointer (Section 6)
     vec2 aspectVec = vec2(uResolution.x / max(uResolution.y, 1.0), 1.0);
-    float softbox = exp(-pow(length((vUv - uPointer) * aspectVec) / 0.40, 2.0));
-    float softboxStrength = uIsLight > 0.5 ? 0.036 : 0.085;
-    color += mix(uCoreColor, uLightColor, 0.5) * softbox * softboxStrength * uReveal;
+    float softbox = exp(-pow(length((vUv - uPointer) * aspectVec) / 0.36, 2.0));
+    float softboxStrength = uIsLight > 0.5 ? 0.036 : 0.088;
+    float localSpec = softbox * (0.6 + 0.8 * relief);
+    color += mix(uCoreColor, uLightColor, 0.58) * localSpec * softboxStrength * uReveal * uTierIntensity;
 
-    // Gentle edge vignette anchored to base color (subtle on light themes)
+    // Soft selective bloom strictly on bright eyes, lights, and embers (Section 6)
+    float bloomMask = smoothstep(0.68, 0.98, lum(color));
+    if (uIsLight < 0.5 && bloomMask > 0.01) {
+      color += mix(uCoreColor, uLightColor, 0.72) * bloomMask * 0.11 * uTierIntensity;
+    }
+
+    // Extended, soft-blurred, palette-graded edge fill when scaled down to preserve safe box (Section 3.4)
+    if (outsideImg) {
+      vec3 ext = sampleBlurredEdge(baseUv);
+      ext = mix(uBaseColor, ext * (uIsLight > 0.5 ? 0.92 : 0.58) + uDeepColor * 0.24, 0.62);
+      float outDist = max(max(-baseUv.x, baseUv.x - 1.0), max(-baseUv.y, baseUv.y - 1.0));
+      color = mix(ext, uBaseColor, smoothstep(0.0, 0.52, outDist));
+    } else {
+      float edgeFade = smoothstep(0.0, 0.042, baseUv.x) * smoothstep(1.0, 0.958, baseUv.x)
+                     * smoothstep(0.0, 0.042, baseUv.y) * smoothstep(1.0, 0.958, baseUv.y);
+      if (edgeFade < 0.999) {
+        vec3 ext = sampleBlurredEdge(baseUv);
+        ext = mix(uBaseColor, ext * (uIsLight > 0.5 ? 0.92 : 0.58) + uDeepColor * 0.24, 0.62);
+        color = mix(ext, color, edgeFade);
+      }
+    }
+
+    // Gentle edge vignette anchored to base color (subtle on light themes) + light film grain
+    float grain = (h21Art(gl_FragCoord.xy + fract(uTime * 13.0) * 73.0) - 0.5) * (uReducedMotion > 0.5 ? 0.0 : 0.018);
+    color += vec3(grain);
     float vig = 1.0 - smoothstep(0.50, 1.24, length((vUv - vec2(0.5)) * vec2(1.12, 1.02)));
-    float vigFloor = uIsLight > 0.5 ? 0.92 : 0.78;
+    float vigFloor = uIsLight > 0.5 ? 0.93 : 0.78;
     color = mix(uBaseColor, color, vigFloor + (1.0 - vigFloor) * vig);
 
     // Light-sweep unveil reveal (F0 -> F3)
