@@ -185,6 +185,9 @@ export class StageEngine {
     dropletSharp: 0,
     emberSeedGlow: 0,
     rimSweep: -0.35,
+    rimIntensity: 0,
+    focusGlow: 0,
+    focusPulse: 0,
     focusBlur: 1,
     headScale: 0.92,
     eyeGlint: 0,
@@ -193,6 +196,20 @@ export class StageEngine {
     rainDensity: 0.2,
     particleDensity: 0,
   };
+
+  private nextHeroSweepAt = 8.5;
+  private heroSweepActive = false;
+  private heroSweepProgress = -0.36;
+  private smoothFocusBoost = 0;
+  private smoothCameraTilt = 0;
+  private nextMode3BlinkAt = 5.5;
+  private mode3BlinkActive = false;
+  private mode3BlinkElapsed = 0;
+  private mode3BlinkDuration = 0.17;
+  private nextLightningAt = 6.5;
+  private lightningActive = false;
+  private lightningElapsed = 0;
+  private lightningDuration = 0.42;
 
   constructor(
     container: HTMLElement,
@@ -321,13 +338,38 @@ export class StageEngine {
         uDeepColor: { value: new THREE.Color(this.currentTheme.palette.deep) },
         uCoreColor: { value: new THREE.Color(this.currentTheme.palette.core) },
         uLightColor: { value: new THREE.Color(this.currentTheme.palette.light) },
+        uIsLight: { value: 0.0 },
+        uArchetype: { value: 0 },
+        uAquatic: { value: 0.0 },
         uCameraScale: { value: 1.0 },
+        uCameraTilt: { value: 0.0 },
         uParallax: { value: new THREE.Vector2(0, 0) },
         uPointer: { value: new THREE.Vector2(0.5, 0.5) },
         uReveal: { value: 0 },
         uSweepX: { value: -0.2 },
         uSweepActive: { value: 0 },
+        uRimSweep: { value: -0.4 },
+        uRimIntensity: { value: 0.0 },
+        uKeyLight: { value: 1.0 },
+        uGlint0: { value: new THREE.Vector2(0.5, 0.5) },
+        uGlint1: { value: new THREE.Vector2(0.5, 0.5) },
+        uHasGlint2: { value: 0.0 },
+        uFocusGlow: { value: 0.0 },
+        uFocusPulse: { value: 0.0 },
+        uFocusBoost: { value: 0.0 },
+        uAnamorphic: { value: 0.0 },
+        uBlink: { value: 0.0 },
+        uMechanicalShutter: { value: 0.0 },
+        uIrisOffset: { value: new THREE.Vector2(0, 0) },
+        uEye0: { value: new THREE.Vector4(0, 0, 0, 0) },
+        uEye1: { value: new THREE.Vector4(0, 0, 0, 0) },
+        uIris0: { value: new THREE.Vector4(0, 0, 0, 0) },
+        uIris1: { value: new THREE.Vector4(0, 0, 0, 0) },
         uBreath: { value: 0 },
+        uHairSway: { value: 0.0 },
+        uLightning: { value: 0.0 },
+        uAuroraWave: { value: 0.0 },
+        uWaterShimmer: { value: 0.0 },
         uLeftCleanMask: { value: 0 },
         uRipplePos: { value: new THREE.Vector2(0.5, 0.5) },
         uRippleProgress: { value: 0 },
@@ -386,7 +428,7 @@ export class StageEngine {
     this.rainMaterial = new THREE.LineBasicMaterial({
       color: new THREE.Color(this.currentTheme.palette.light),
       transparent: true,
-      opacity: 0.28,
+      opacity: 0.46,
       blending: THREE.AdditiveBlending,
       depthTest: false,
       depthWrite: false,
@@ -397,7 +439,7 @@ export class StageEngine {
     this.scene.add(this.rainLines);
 
     // 5. Soft multi-style particle system (embers, snow, dust, petals, spores, sparks, mist)
-    const ambientCount = this.isMobileLayout ? 40 : 72;
+    const ambientCount = this.isMobileLayout ? 48 : 96;
     const burstPool = 24;
     const totalParticles = ambientCount + burstPool;
     this.particlePositions = new Float32Array(totalParticles * 3);
@@ -581,11 +623,63 @@ export class StageEngine {
     this.heroMaterial.uniforms.uLightColor.value.set(p.light);
 
     // Update universal hero artwork shader uniforms
-    this.heroArtMaterial.uniforms.uBaseColor.value.set(p.base);
-    this.heroArtMaterial.uniforms.uDeepColor.value.set(p.deep);
-    this.heroArtMaterial.uniforms.uCoreColor.value.set(p.core);
-    this.heroArtMaterial.uniforms.uLightColor.value.set(p.light);
-    this.heroArtMaterial.uniforms.uLeftCleanMask.value = this.currentTheme.leftCleanMask ?? 0;
+    const hm = this.currentTheme.heroMotion;
+    const archIdx =
+      hm?.archetype === 'character' ? 1 : hm?.archetype === 'wildlife' ? 2 : hm?.archetype === 'landscape' ? 3 : 0;
+    const au = this.heroArtMaterial.uniforms;
+    au.uBaseColor.value.set(p.base);
+    au.uDeepColor.value.set(p.deep);
+    au.uCoreColor.value.set(p.core);
+    au.uLightColor.value.set(p.light);
+    au.uIsLight.value = this.currentTheme.isLight ? 1.0 : 0.0;
+    au.uArchetype.value = archIdx;
+    au.uAquatic.value = hm?.aquatic ? 1.0 : 0.0;
+    au.uLeftCleanMask.value = this.currentTheme.leftCleanMask ?? 0;
+    au.uGlint0.value.set(hm?.glintX ?? 0.5, hm ? 1 - hm.glintY : 0.5);
+    if (hm?.glint2X !== undefined && hm?.glint2Y !== undefined) {
+      au.uGlint1.value.set(hm.glint2X, 1 - hm.glint2Y);
+      au.uHasGlint2.value = 1.0;
+    } else {
+      au.uHasGlint2.value = 0.0;
+    }
+    au.uAnamorphic.value = hm?.anamorphicFlare ? 1.0 : 0.0;
+    au.uMechanicalShutter.value = hm?.mechanicalShutter ? 1.0 : 0.0;
+    au.uBlink.value = 0.0;
+    au.uIrisOffset.value.set(0, 0);
+    if (hm?.eyes && hm.eyes.length > 0) {
+      const e0 = hm.eyes[0];
+      au.uEye0.value.set(e0.u, 1 - e0.y, e0.ax, e0.ay);
+      au.uIris0.value.set(e0.irx, e0.iry, e0.tilt, 0);
+      if (hm.eyes.length > 1) {
+        const e1 = hm.eyes[1];
+        au.uEye1.value.set(e1.u, 1 - e1.y, e1.ax, e1.ay);
+        au.uIris1.value.set(e1.irx, e1.iry, e1.tilt, 0);
+      } else {
+        au.uEye1.value.set(0, 0, 0, 0);
+        au.uIris1.value.set(0, 0, 0, 0);
+      }
+    } else {
+      au.uEye0.value.set(0, 0, 0, 0);
+      au.uEye1.value.set(0, 0, 0, 0);
+      au.uIris0.value.set(0, 0, 0, 0);
+      au.uIris1.value.set(0, 0, 0, 0);
+    }
+    au.uHairSway.value = hm?.hairSway ? 1.0 : 0.0;
+    au.uAuroraWave.value = hm?.auroraWave ? 1.0 : 0.0;
+    au.uWaterShimmer.value = hm?.waterShimmer ? 1.0 : 0.0;
+    au.uLightning.value = 0.0;
+    this.lightningActive = false;
+    this.lightningElapsed = 0;
+    this.nextLightningAt = this.elapsedTime + 5.5 + Math.random() * 4.0;
+    this.mode3BlinkActive = false;
+    this.mode3BlinkElapsed = 0;
+    this.nextMode3BlinkAt = this.elapsedTime + (hm?.blinkIntervalSec ?? 6.0);
+    this.heroSweepActive = false;
+    this.heroSweepProgress = -0.36;
+    this.smoothFocusBoost = 0;
+    this.smoothCameraTilt = 0;
+    au.uCameraTilt.value = 0;
+    au.uFocusBoost.value = 0;
 
     // Update procedural world shader uniforms
     const proc = this.currentTheme.procedural;
@@ -602,8 +696,10 @@ export class StageEngine {
       this.proceduralMaterial.uniforms.uRingCount.value = proc.ringCount;
     }
 
-    // Smoke plane only on Ember Coil
+    // Smoke plane ONLY on Ember Coil so all 4K artworks stay crystal-sharp & zero-haze
     this.smokeMesh.visible = mode === 1;
+    this.smokeMaterial.uniforms.uSmokeColor.value.set('#35201C');
+    this.smokeMaterial.uniforms.uWarmTint.value.set('#D65B35');
 
     // Tinted particles locked to active palette
     this.rainMaterial.color.set(this.currentTheme.isLight ? p.core : p.light);
@@ -785,6 +881,93 @@ export class StageEngine {
 
       if (startAtFrame02) tl.seek(0.6);
       this.introTl = tl;
+    } else if (mode === 3) {
+      // 4K Hero Artworks: 4 tailored, zero-blur GSAP + Three.js choreographies
+      const arch = this.currentTheme.heroMotion?.archetype ?? 'machine';
+      const baseScale = this.currentTheme.heroMotion?.cropZoom ?? (this.currentTheme.heroMotion?.tiltDeg ? 1.02 : 1.0);
+      const sweepInterval = this.currentTheme.heroMotion?.sweepIntervalSec ?? 9.0;
+
+      Object.assign(a, {
+        cameraScale: baseScale + (arch === 'machine' ? 0.08 : arch === 'character' ? 0.09 : arch === 'wildlife' ? 0.06 : 0.07),
+        reveal: 0,
+        sweepX: -0.16,
+        sweepActive: 0,
+        keyLight: 0,
+        rimSweep: -0.36,
+        rimIntensity: 0,
+        focusGlow: 0,
+        focusPulse: 0,
+        smokeOpacity: 0,
+        smokePart: 0,
+        rainDensity: 0.22,
+        particleDensity: 0.25,
+      });
+
+      const tl = gsap.timeline({
+        onComplete: () => {
+          this.phase = 'idle';
+          this.nextHeroSweepAt = this.elapsedTime + sweepInterval;
+          this.nextMode3BlinkAt = this.elapsedTime + (this.currentTheme.heroMotion?.blinkIntervalSec ?? 5.5);
+          this.nextLightningAt = this.elapsedTime + 4.5 + Math.random() * 4.0;
+          this.callbacks.onPhaseChange?.('idle');
+        },
+      });
+
+      if (arch === 'machine') {
+        // Commercial studio reveal: laser contour scan -> headlight/visor ignition -> sharp settle
+        tl.to(a, { sweepActive: 1, duration: 0.14, ease: 'power2.in' }, 0.14);
+        tl.to(a, { sweepX: 1.24, duration: 0.62, ease: 'power2.out' }, 0.14);
+        tl.to(a, { sweepActive: 0, duration: 0.22, ease: 'power2.out' }, 0.72);
+        tl.to(a, { reveal: 1.0, keyLight: 0.85, rimIntensity: 1.0, duration: 0.55, ease: 'power3.out' }, 0.34);
+        tl.to(a, { rimSweep: 1.4, duration: 0.88, ease: 'power1.inOut' }, 0.42);
+        tl.to(a, { rimIntensity: 0.0, duration: 0.28, ease: 'power2.out' }, 1.22);
+        tl.to(a, { cameraScale: baseScale, keyLight: 1.0, focusGlow: 1.0, rainDensity: 1.0, particleDensity: 1.0, duration: 0.55, ease: 'expo.out' }, 0.96);
+        tl.fromTo(a, { focusPulse: 1.0 }, { focusPulse: 0.0, duration: 0.52, ease: 'power2.out' }, 1.02);
+      } else if (arch === 'character') {
+        // Hero portrait reveal (inspired by Blue Gaze): scan beam -> key rim -> visor/eye ignition
+        tl.to(a, { sweepActive: 1, duration: 0.14, ease: 'power2.in' }, 0.18);
+        tl.to(a, { sweepX: 1.2, duration: 0.68, ease: 'power2.out' }, 0.18);
+        tl.to(a, { sweepActive: 0, duration: 0.24, ease: 'power2.out' }, 0.82);
+        tl.to(a, { cameraScale: baseScale + 0.03, reveal: 0.92, keyLight: 0.78, rimIntensity: 0.9, duration: 0.5, ease: 'power3.out' }, 0.55);
+        tl.to(a, { rimSweep: 1.38, duration: 0.82, ease: 'power1.inOut' }, 0.55);
+        tl.to(a, { cameraScale: baseScale, reveal: 1.0, keyLight: 1.0, focusGlow: 1.0, rainDensity: 1.0, particleDensity: 1.0, duration: 0.42, ease: 'expo.out' }, 1.08);
+        tl.to(a, { rimIntensity: 0.0, duration: 0.28, ease: 'power2.out' }, 1.32);
+        tl.fromTo(a, { focusPulse: 1.0 }, { focusPulse: 0.0, duration: 0.55, ease: 'power2.out' }, 1.1);
+      } else if (arch === 'wildlife') {
+        // Creature reveal (inspired by Ember Coil): silhouette rim sweep -> eye/bio glint -> particles
+        tl.to(a, { reveal: 0.45, rimIntensity: 1.0, particleDensity: 0.6, duration: 0.42, ease: 'sine.in' }, 0.18);
+        tl.to(a, { rimSweep: 1.38, duration: 0.92, ease: 'power1.inOut' }, 0.28);
+        tl.to(a, { reveal: 1.0, keyLight: 1.0, cameraScale: baseScale, particleDensity: 1.0, rainDensity: 1.0, duration: 0.65, ease: 'power3.out' }, 0.72);
+        tl.to(a, { focusGlow: 1.0, duration: 0.36, ease: 'expo.out' }, 1.04);
+        tl.fromTo(a, { focusPulse: 1.0 }, { focusPulse: 0.0, duration: 0.55, ease: 'power2.out' }, 1.06);
+        tl.to(a, { rimIntensity: 0.0, duration: 0.3, ease: 'power2.out' }, 1.24);
+      } else {
+        // Landscape reveal: broad dawn sweep -> crisp crane settle -> atmospheric snow/petals/dust
+        tl.to(a, { reveal: 1.0, keyLight: 1.0, cameraScale: baseScale, particleDensity: 1.0, rainDensity: 1.0, duration: 0.95, ease: 'power3.out' }, 0.18);
+        tl.to(a, { rimIntensity: 0.75, duration: 0.25, ease: 'power2.in' }, 0.25);
+        tl.to(a, { rimSweep: 1.35, duration: 1.1, ease: 'power1.inOut' }, 0.25);
+        tl.to(a, { rimIntensity: 0.0, duration: 0.35, ease: 'power2.out' }, 1.22);
+        tl.to(a, { focusGlow: 0.72, duration: 0.48, ease: 'power2.out' }, 0.95);
+      }
+
+      // Staggered glass UI choreography
+      if (isMen) {
+        tl.call(() => this.callbacks.onUiReveal?.({ sidebar: true }), [], 1.16);
+        tl.call(() => this.callbacks.onUiReveal?.({ topBar: true, glassSweep: true }), [], 1.28);
+        tl.call(() => this.callbacks.onUiReveal?.({ panelLeft: true }), [], 1.40);
+        tl.call(() => this.callbacks.onUiReveal?.({ panelRight: true }), [], 1.50);
+        tl.call(() => this.callbacks.onUiReveal?.({ bottomStrip: true }), [], 1.58);
+        tl.call(() => this.callbacks.onUiReveal?.({ icons: true }), [], 1.72);
+      } else {
+        tl.call(() => this.callbacks.onUiReveal?.({ tallPanel: true }), [], 1.18);
+        tl.call(() => this.callbacks.onUiReveal?.({ stackPanels: true }), [], 1.30);
+        tl.call(() => this.callbacks.onUiReveal?.({ roundPanel: true }), [], 1.44);
+        tl.call(() => this.callbacks.onUiReveal?.({ dock: true }), [], 1.58);
+        tl.call(() => this.callbacks.onUiReveal?.({ icons: true }), [], 1.74);
+      }
+
+      if (startAtFrame02) tl.seek(0.32);
+      this.introTl = tl;
     } else {
       // Procedural 2.5D world choreography (snappy, luminous, zero clutter)
       Object.assign(a, {
@@ -842,8 +1025,12 @@ export class StageEngine {
     this.introTl?.kill();
     const isBlue = this.currentTheme.shaderMode === 0;
     const isEmber = this.currentTheme.shaderMode === 1;
+    const isHeroArt = this.currentTheme.shaderMode === 3;
+    const baseScale = isHeroArt
+      ? this.currentTheme.heroMotion?.cropZoom ?? (this.currentTheme.heroMotion?.tiltDeg ? 1.02 : 1.0)
+      : 1.0;
     Object.assign(this.anim, {
-      cameraScale: 1.0,
+      cameraScale: baseScale,
       reveal: 1.0,
       sweepX: 1.3,
       sweepActive: 0,
@@ -855,6 +1042,9 @@ export class StageEngine {
       dropletSharp: 1.0,
       emberSeedGlow: 0,
       rimSweep: 1.4,
+      rimIntensity: 0,
+      focusGlow: isHeroArt ? 0.92 : 0,
+      focusPulse: 0,
       focusBlur: 0,
       headScale: 1.0,
       eyeGlint: isEmber ? 1.0 : 0,
@@ -864,6 +1054,11 @@ export class StageEngine {
       particleDensity: this.reducedMotion ? 0 : 1.0,
     });
     this.phase = 'idle';
+    this.mode3BlinkActive = false;
+    this.lightningActive = false;
+    this.heroArtMaterial.uniforms.uBlink.value = 0;
+    this.heroArtMaterial.uniforms.uLightning.value = 0;
+    this.heroArtMaterial.uniforms.uIrisOffset.value.set(0, 0);
     this.syncUniformsFromAnim();
     this.callbacks.onUiReveal?.({
       sidebar: true,
@@ -912,6 +1107,11 @@ export class StageEngine {
     au.uReveal.value = a.reveal;
     au.uSweepX.value = a.sweepX;
     au.uSweepActive.value = a.sweepActive;
+    au.uKeyLight.value = a.keyLight;
+    au.uRimSweep.value = a.rimSweep;
+    au.uRimIntensity.value = a.rimIntensity;
+    au.uFocusGlow.value = a.focusGlow;
+    au.uFocusPulse.value = a.focusPulse;
 
     this.smokeMaterial.uniforms.uOpacity.value = a.smokeOpacity;
     this.smokeMaterial.uniforms.uPart.value = a.smokePart;
@@ -1045,7 +1245,7 @@ export class StageEngine {
   private updateRain(dt: number): void {
     const pos = this.rainPositions;
     const densityFactor = this.rainDensity;
-    this.rainMaterial.opacity = Math.min(0.32, densityFactor * (this.currentTheme.isLight ? 0.22 : 0.3));
+    this.rainMaterial.opacity = Math.min(0.52, densityFactor * (this.currentTheme.isLight ? 0.34 : 0.48));
 
     for (let i = 0; i < this.rainDrops.length; i++) {
       const d = this.rainDrops[i];
@@ -1124,15 +1324,17 @@ export class StageEngine {
 
         const fadeIn = Math.min(1, e.life / 0.6);
         const fadeOut = isFalling ? Math.min(1, (e.y + 1.15) * 2.5) : Math.min(1, (1.15 - e.y) * 2.5);
-        const lightScale = this.currentTheme.isLight ? 0.55 : 0.85;
+        const lightScale = this.currentTheme.isLight ? 0.78 : 1.22;
         e.alpha = Math.max(
           0,
-          fadeIn * fadeOut * (0.42 + 0.28 * Math.sin(this.elapsedTime * 2.4 + i)) * lightScale
+          fadeIn * fadeOut * (0.48 + 0.32 * Math.sin(this.elapsedTime * 2.4 + i)) * lightScale
         );
         if (style === 'petals' || style === 'mist') {
-          this.particleSizes[i] = e.size * (style === 'mist' ? 2.4 : 1.75);
+          this.particleSizes[i] = e.size * (style === 'mist' ? 2.5 : 1.85);
+        } else if (style === 'embers' || style === 'sparks') {
+          this.particleSizes[i] = e.size * 1.32;
         } else {
-          this.particleSizes[i] = e.size;
+          this.particleSizes[i] = e.size * 1.15;
         }
       }
 
@@ -1343,6 +1545,123 @@ export class StageEngine {
               angleRad: lm.tongueOrigin.angleRad,
               lengthPx: lm.tongueOrigin.length * this.width,
             });
+          }
+        }
+      }
+
+      // Universal 4K Hero Artworks (Mode 3): periodic rim sweep, rigid camera lean, proximity glint boost
+      if (this.currentTheme.shaderMode === 3) {
+        const hm = this.currentTheme.heroMotion;
+        const au = this.heroArtMaterial.uniforms;
+
+        // Rigid gimbal roll toward cursor (zero line distortion!)
+        const targetTiltRad =
+          !this.reducedMotion && hm?.tiltDeg
+            ? THREE.MathUtils.degToRad((this.smoothPointer.x - 0.5) * 2 * hm.tiltDeg)
+            : 0;
+        this.smoothCameraTilt += (targetTiltRad - this.smoothCameraTilt) * damp;
+        au.uCameraTilt.value = this.smoothCameraTilt;
+
+        // Pointer proximity brighten near focal glint (eyes / headlights / visor / cockpit)
+        let targetBoost = 0;
+        if (!this.reducedMotion && hm && this.phase === 'idle') {
+          const baseS = hm.cropZoom ?? (hm.tiltDeg ? 1.02 : 1.0);
+          const p0 = this.imageUvToViewportPx(hm.glintX, 1 - hm.glintY, baseS);
+          const pxX = this.smoothPointer.x * this.width;
+          const pxY = (1 - this.smoothPointer.y) * this.height;
+          let minD = Math.hypot(pxX - p0.x, pxY - p0.y) / Math.max(this.width, 1);
+          if (hm.glint2X !== undefined && hm.glint2Y !== undefined) {
+            const p1 = this.imageUvToViewportPx(hm.glint2X, 1 - hm.glint2Y, baseS);
+            minD = Math.min(minD, Math.hypot(pxX - p1.x, pxY - p1.y) / Math.max(this.width, 1));
+          }
+          if (minD < 0.22) {
+            targetBoost = 1 - minD / 0.22;
+          }
+        }
+        this.smoothFocusBoost += (targetBoost - this.smoothFocusBoost) * damp;
+        au.uFocusBoost.value = this.smoothFocusBoost;
+
+        // Subtle iris gaze tracking & physical blinking (eyelids or mechanical shutter)
+        const hasEyes = Boolean(hm?.eyes && hm.eyes.length > 0);
+        if (hasEyes && !this.reducedMotion) {
+          const irisPx = 6.5;
+          const gX = ((this.smoothPointer.x - 0.5) * 2 * irisPx) / Math.max(this.width, 1);
+          const gY = ((this.smoothPointer.y - 0.5) * 2 * irisPx) / Math.max(this.height, 1);
+          au.uIrisOffset.value.set(gX, gY);
+
+          if (this.phase === 'idle') {
+            if (!this.mode3BlinkActive && this.elapsedTime >= this.nextMode3BlinkAt) {
+              this.mode3BlinkActive = true;
+              this.mode3BlinkElapsed = 0;
+              this.mode3BlinkDuration = hm?.mechanicalShutter ? 0.24 : 0.17;
+            }
+            if (this.mode3BlinkActive) {
+              this.mode3BlinkElapsed += dt;
+              const t = this.mode3BlinkElapsed / Math.max(this.mode3BlinkDuration, 0.08);
+              if (t >= 1) {
+                this.mode3BlinkActive = false;
+                au.uBlink.value = 0;
+                const baseInt = hm?.blinkIntervalSec ?? 6.0;
+                this.nextMode3BlinkAt = this.elapsedTime + Math.max(3.6, baseInt - 1.0 + Math.random() * 2.4);
+              } else {
+                au.uBlink.value = Math.sin(t * Math.PI);
+              }
+            }
+          }
+        } else {
+          au.uIrisOffset.value.set(0, 0);
+          au.uBlink.value = 0;
+        }
+
+        // Dramatic subtle periodic storm lightning flash (respects <3Hz flash safety)
+        if (hm?.lightningFlash && !this.reducedMotion && this.phase === 'idle') {
+          if (!this.lightningActive && this.elapsedTime >= this.nextLightningAt) {
+            this.lightningActive = true;
+            this.lightningElapsed = 0;
+            this.lightningDuration = 0.48;
+          }
+          if (this.lightningActive) {
+            this.lightningElapsed += dt;
+            const lt = this.lightningElapsed / this.lightningDuration;
+            if (lt >= 1) {
+              this.lightningActive = false;
+              au.uLightning.value = 0;
+              this.nextLightningAt = this.elapsedTime + 6.5 + Math.random() * 4.5;
+            } else {
+              // Crisp primary flash + gentle secondary rumble echo
+              const p1 = Math.exp(-Math.pow((lt - 0.18) / 0.09, 2));
+              const p2 = 0.55 * Math.exp(-Math.pow((lt - 0.54) / 0.14, 2));
+              au.uLightning.value = Math.min(1, p1 + p2);
+            }
+          }
+        } else {
+          au.uLightning.value = 0;
+        }
+
+        // Periodic traveling studio/contour rim-light sweep during idle
+        if (!this.reducedMotion && this.phase === 'idle') {
+          const interval = hm?.sweepIntervalSec ?? 5.8;
+          if (!this.heroSweepActive && this.elapsedTime >= this.nextHeroSweepAt) {
+            this.heroSweepActive = true;
+            this.heroSweepProgress = -0.36;
+          }
+          if (this.heroSweepActive) {
+            const speed = hm?.archetype === 'landscape' ? 0.56 : 0.88;
+            this.heroSweepProgress += dt * speed;
+            au.uRimSweep.value = this.heroSweepProgress;
+            // Smooth fade-in and fade-out envelope so sweep enters gracefully
+            const env =
+              this.heroSweepProgress < -0.1
+                ? Math.max(0, (this.heroSweepProgress + 0.36) / 0.26)
+                : this.heroSweepProgress > 1.15
+                  ? Math.max(0, (1.45 - this.heroSweepProgress) / 0.30)
+                  : 1.0;
+            au.uRimIntensity.value = env * (hm?.archetype === 'landscape' ? 0.72 : 1.0);
+            if (this.heroSweepProgress >= 1.45) {
+              this.heroSweepActive = false;
+              au.uRimIntensity.value = 0;
+              this.nextHeroSweepAt = this.elapsedTime + interval;
+            }
           }
         }
       }

@@ -70,6 +70,42 @@ export interface ThemeLandmarks {
   tongueOrigin?: { u: number; y: number; angleRad: number; length: number };
 }
 
+export type HeroMotionArchetype = 'machine' | 'character' | 'wildlife' | 'landscape';
+
+export interface HeroMotionSpec {
+  archetype: HeroMotionArchetype;
+  /** Primary focal glint anchor in image UV (0..1 from top-left) */
+  glintX: number;
+  glintY: number;
+  /** Optional secondary glint anchor in image UV (e.g. second headlight/eye) */
+  glint2X?: number;
+  glint2Y?: number;
+  /** Exact eye / optical lens landmarks in image space for real physical blinking & gaze tracking */
+  eyes?: EyeLandmark[];
+  /** Blink interval in seconds (when eyes are provided) */
+  blinkIntervalSec?: number;
+  /** Use mechanical iris aperture shutter blink instead of organic eyelid */
+  mechanicalShutter?: boolean;
+  /** Render crisp horizontal anamorphic headlight/lens flare at focal glints */
+  anamorphicFlare?: boolean;
+  /** Optional base framing zoom (e.g. 1.28 to cleanly eliminate image letterbox bars) */
+  cropZoom?: number;
+  /** Subtle Blue-Gaze-style hair-strand wind sway outside protected eye apertures */
+  hairSway?: boolean;
+  /** Subtle periodic storm lightning rim/sky flash */
+  lightningFlash?: boolean;
+  /** Animated aurora ribbon shimmer in the upper sky */
+  auroraWave?: boolean;
+  /** Crisp horizontal moonlight/reflection shimmer on lower water plane */
+  waterShimmer?: boolean;
+  /** Restrictive underwater sunbeam caustics (only for aquatic scenes) */
+  aquatic?: boolean;
+  /** Rigid camera lean toward pointer in degrees (0 = locked horizon) */
+  tiltDeg?: number;
+  /** Interval in seconds between periodic rim-light sweeps during idle */
+  sweepIntervalSec?: number;
+}
+
 export interface ThemeConfig {
   id: ThemeId;
   section: ThemeSection;
@@ -85,6 +121,8 @@ export interface ThemeConfig {
   shaderMode: 0 | 1 | 2 | 3;
   /** Optional smooth base-color fade mask across left negative space (0..1) */
   leftCleanMask?: number;
+  /** Tailored GSAP + Three.js motion choreography for shaderMode 3 artworks */
+  heroMotion?: HeroMotionSpec;
   palette: ThemePalette;
   assets?: {
     desktop: string;

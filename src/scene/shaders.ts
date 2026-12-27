@@ -490,26 +490,80 @@ export const heroArtFragmentShader = /* glsl */ `
   uniform sampler2D uMap;
   uniform vec2 uResolution;
   uniform float uImgAspect;
-  uniform vec2 uFocus;       // 0..1 bottom-origin focus point
+  uniform vec2 uFocus;         // 0..1 bottom-origin focus point
   uniform float uTime;
   uniform vec3 uBaseColor;
   uniform vec3 uDeepColor;
   uniform vec3 uCoreColor;
   uniform vec3 uLightColor;
+  uniform float uIsLight;      // 1.0 for light themes (keeps bright skies/snow crisp)
+  uniform int uArchetype;      // 0=machine, 1=character, 2=wildlife, 3=landscape
+  uniform float uAquatic;      // 1.0 only for underwater scenes
   uniform float uCameraScale;
+  uniform float uCameraTilt;   // Rigid gimbal roll in radians (zero warping)
   uniform vec2 uParallax;
   uniform vec2 uPointer;
   uniform float uReveal;
   uniform float uSweepX;
   uniform float uSweepActive;
+  uniform float uRimSweep;     // Traveling studio/contour rim sweep (-0.4..1.45)
+  uniform float uRimIntensity; // Intensity of traveling rim light (0..1)
+  uniform float uKeyLight;     // Directional studio key light fade-in (0..1)
+  uniform vec2 uGlint0;        // Primary focal glint in image UV (bottom-origin)
+  uniform vec2 uGlint1;        // Secondary focal glint in image UV (bottom-origin)
+  uniform float uHasGlint2;    // 1.0 if secondary glint is active
+  uniform float uFocusGlow;    // Focal ignition glow (0..1)
+  uniform float uFocusPulse;   // Opening radial pulse (1..0)
+  uniform float uFocusBoost;   // Proximity cursor brighten (0..1)
+  uniform float uAnamorphic;   // 1.0 enables crisp horizontal anamorphic lens flare
+  uniform float uBlink;        // Physical eyelid or shutter closure (0 open -> 1 closed)
+  uniform float uMechanicalShutter; // 1.0 = radial concentric metal shutter blink (owl)
+  uniform vec2 uIrisOffset;    // Subtle gaze shift in image UV
+  uniform vec4 uEye0;          // u, v (bottom-origin), ax, ay
+  uniform vec4 uEye1;
+  uniform vec4 uIris0;         // irx, iry, tilt, unused
+  uniform vec4 uIris1;
   uniform float uBreath;
-  uniform float uLeftCleanMask; // optional smooth left negative-space veil
+  uniform float uHairSway;      // 1.0 enables protected outer hair-strand sway
+  uniform float uLightning;     // 0..1 dramatic storm flash envelope
+  uniform float uAuroraWave;    // 1.0 enables upper-sky aurora shimmer
+  uniform float uWaterShimmer;  // 1.0 enables lower-horizon reflection sparkle
+  uniform float uLeftCleanMask; // Optional smooth left negative-space veil
   uniform vec2 uRipplePos;
   uniform float uRippleProgress;
 
+  float h21Art(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+  }
+
+  float noiseArt(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    return mix(
+      mix(h21Art(i), h21Art(i + vec2(1.0, 0.0)), u.x),
+      mix(h21Art(i + vec2(0.0, 1.0)), h21Art(i + vec2(1.0, 1.0)), u.x),
+      u.y
+    );
+  }
+
+  vec2 rot2(vec2 p, float a) {
+    float c = cos(a);
+    float s = sin(a);
+    return vec2(c * p.x - s * p.y, s * p.x + c * p.y);
+  }
+
   vec2 coverUv(vec2 screenUv, float scale) {
     float screenAspect = uResolution.x / max(uResolution.y, 1.0);
-    vec2 centered = (screenUv - 0.5) / max(scale, 0.25) + 0.5;
+    // Rigid micro-rotation around center inside slight safety zoom (zero distortion)
+    vec2 local = screenUv - 0.5;
+    if (abs(uCameraTilt) > 0.0001) {
+      vec2 asp = vec2(screenAspect, 1.0);
+      local = rot2(local * asp, uCameraTilt) / asp;
+    }
+    vec2 centered = local / max(scale, 0.25) + 0.5;
     vec2 uv = centered;
     if (screenAspect > uImgAspect) {
       float s = uImgAspect / screenAspect;
@@ -523,66 +577,278 @@ export const heroArtFragmentShader = /* glsl */ `
     return uv;
   }
 
+  float lum(vec3 c) {
+    return dot(c, vec3(0.299, 0.587, 0.114));
+  }
+
+  float mode3IrisMask(vec2 uv, vec4 eye, vec4 irisMeta) {
+    if (irisMeta.x <= 0.001) return 0.0;
+    vec2 local = rot2(uv - eye.xy, irisMeta.z);
+    float d = length(local / max(irisMeta.xy, vec2(0.001)));
+    return 1.0 - smoothstep(0.72, 1.02, d);
+  }
+
+  vec3 applyMode3Blink(vec2 uv, vec4 eye, vec4 irisMeta, vec3 baseCol) {
+    if (eye.z <= 0.001 || eye.w <= 0.001 || uBlink <= 0.002) return baseCol;
+    vec2 local = rot2(uv - eye.xy, irisMeta.z);
+    vec2 en = local / eye.zw;
+    float d = length(en);
+    if (d > 1.38) return baseCol;
+
+    if (uMechanicalShutter > 0.5) {
+      // Concentric oxidized-metal mechanical camera shutter closing over iris lens
+      float openRad = mix(1.02, 0.04, uBlink);
+      float outerMask = 1.0 - smoothstep(0.94, 1.08, d);
+      float shutterMask = smoothstep(openRad - 0.10, openRad + 0.04, d) * outerMask;
+      vec3 bezelSample = texture2D(uMap, clamp(eye.xy + vec2(0.0, eye.w * 1.24), 0.01, 0.99)).rgb;
+      float seg = abs(sin(atan(en.y, en.x) * 4.0 + uBlink * 2.2));
+      vec3 bladeCol = mix(uBaseColor * 0.7 + bezelSample * 0.35, uDeepColor * 0.95 + uLightColor * 0.12, seg * 0.45);
+      float rimEdge = exp(-pow((d - openRad) / 0.06, 2.0)) * outerMask;
+      bladeCol += uLightColor * rimEdge * 0.42;
+      return mix(baseCol, bladeCol, shutterMask);
+    }
+
+    float arch = 1.0 - min(en.x * en.x, 1.0);
+    float topEdge = mix(1.02, -0.18, uBlink) * pow(max(arch, 0.0), 0.58);
+    float botEdge = mix(-1.02, -0.18, uBlink) * pow(max(arch, 0.0), 0.58);
+
+    float horiz = 1.0 - smoothstep(0.86, 1.08, abs(en.x));
+    float upperLidMask = smoothstep(topEdge - 0.14, topEdge + 0.08, en.y) * smoothstep(1.26, 0.88, en.y) * horiz;
+    float lowerLidMask = smoothstep(botEdge + 0.14, botEdge - 0.08, en.y) * smoothstep(-1.26, -0.88, en.y) * horiz;
+    float lidMask = clamp((upperLidMask + lowerLidMask) * smoothstep(0.02, 0.14, uBlink), 0.0, 1.0);
+
+    vec3 upperSample = texture2D(uMap, clamp(eye.xy + vec2(0.0, eye.w * 1.45), 0.01, 0.99)).rgb;
+    vec3 lowerSample = texture2D(uMap, clamp(eye.xy - vec2(0.0, eye.w * 1.45), 0.01, 0.99)).rgb;
+    vec3 lidColor = mix(lowerSample, upperSample, smoothstep(-0.3, 0.5, en.y));
+    float crease = smoothstep(0.08, 0.52, abs(en.y - topEdge));
+    lidColor = mix(lidColor * 0.72, uDeepColor * 0.52 + lidColor * 0.48, 0.25 + 0.25 * (1.0 - arch));
+    float lashLine = exp(-pow((en.y - topEdge) / 0.11, 2.0)) * horiz * smoothstep(0.06, 0.30, uBlink);
+    lidColor = mix(lidColor, uBaseColor * 0.30, lashLine * 0.90);
+    float wetSheen = exp(-pow((en.y - (topEdge + 0.24)) / 0.14, 2.0)) * horiz * smoothstep(0.3, 0.9, uBlink) * (0.5 + 0.5 * crease);
+    lidColor += uLightColor * wetSheen * 0.14;
+    return mix(baseCol, lidColor, lidMask);
+  }
+
   void main() {
     float scale = uCameraScale * (1.0 + uBreath);
     vec2 baseUv = coverUv(vUv, scale);
 
-    float lumaEst = dot(texture2D(uMap, clamp(baseUv, 0.002, 0.998)).rgb, vec3(0.299, 0.587, 0.114));
-    float centerBoost = 1.0 - smoothstep(0.18, 0.72, length((baseUv - uFocus) * vec2(1.0, 1.15)));
-    float depth = clamp(0.14 + centerBoost * 0.58 + lumaEst * 0.28, 0.0, 1.0);
+    // Smooth clean 2.5D depth parallax (clamped so straight lines stay crisp!)
+    float lumaEst = lum(texture2D(uMap, clamp(baseUv, 0.002, 0.998)).rgb);
+    float centerBoost = 1.0 - smoothstep(0.22, 0.85, length((baseUv - uFocus) * vec2(0.95, 1.15)));
+    float depth = clamp(0.18 + centerBoost * 0.50 + lumaEst * 0.18, 0.0, 1.0);
 
-    vec2 uv = baseUv + uParallax * (depth - 0.30);
+    vec2 uv = baseUv + uParallax * (depth - 0.34);
 
-    // Click ripple refraction
+    // Subtle Blue-Gaze-style hair-strand wind sway (strictly masked away from eyes & nose bridge!)
+    if (uHairSway > 0.5) {
+      float hairTop = smoothstep(0.56, 0.94, uv.y);
+      float hairSide = (smoothstep(0.28, 0.04, uv.x) + smoothstep(0.74, 0.96, uv.x)) * smoothstep(0.18, 0.68, uv.y);
+      float swayMask = clamp(hairTop + hairSide * 0.55, 0.0, 1.0);
+      if (uEye0.z > 0.001) {
+        float safe0 = 1.0 - smoothstep(0.95, 1.65, length((uv - uEye0.xy) / max(uEye0.zw, vec2(0.01))));
+        swayMask *= (1.0 - safe0);
+      }
+      if (uEye1.z > 0.001) {
+        float safe1 = 1.0 - smoothstep(0.95, 1.65, length((uv - uEye1.xy) / max(uEye1.zw, vec2(0.01))));
+        swayMask *= (1.0 - safe1);
+      }
+      float n = noiseArt(vec2(uv.x * 14.0, uv.y * 5.0 + uTime * 0.42));
+      uv.x += sin(uTime * 1.1 + uv.x * 12.0 + n * 2.4) * 0.0028 * swayMask;
+    }
+
+    // Crisp click ripple ring (ultra-subtle lens nudge, zero smeared RGB blur!)
     float rippleRing = 0.0;
     if (uRippleProgress > 0.0 && uRippleProgress < 1.0) {
       vec2 aspectVec = vec2(uResolution.x / max(uResolution.y, 1.0), 1.0);
       vec2 diff = (vUv - uRipplePos) * aspectVec;
       float dist = length(diff);
-      float radius = uRippleProgress * 0.48;
-      float wave = exp(-pow((dist - radius) / 0.024, 2.0));
+      float radius = uRippleProgress * 0.44;
+      float wave = exp(-pow((dist - radius) / 0.020, 2.0));
       float fade = 1.0 - uRippleProgress;
-      uv += normalize(diff + vec2(0.0001)) * wave * fade * 0.006;
-      rippleRing = wave * fade * 0.38;
+      uv += normalize(diff + vec2(0.0001)) * wave * fade * 0.0032;
+      rippleRing = wave * fade * 0.42;
     }
 
     vec3 color = texture2D(uMap, clamp(uv, 0.001, 0.999)).rgb;
-    float luma = dot(color, vec3(0.299, 0.587, 0.114));
 
-    // Gentle color-grade lock honoring each theme's 4 exact hexes while preserving photoreal fidelity
-    color = mix(uBaseColor, color, smoothstep(0.0, 0.15, luma + 0.055));
-    color = mix(color, color * 0.94 + uLightColor * 0.08, smoothstep(0.70, 1.0, luma));
+    // Real iris gaze tracking inside eye aperture (only when eye landmarks exist)
+    float eyeOpenFactor = 1.0 - smoothstep(0.22, 0.72, uBlink);
+    if (uIris0.x > 0.001 || uIris1.x > 0.001) {
+      float m0 = mode3IrisMask(uv, uEye0, uIris0);
+      float m1 = mode3IrisMask(uv, uEye1, uIris1);
+      float trackMask = max(m0, m1) * eyeOpenFactor;
+      if (trackMask > 0.01) {
+        vec2 shiftedUv = clamp(uv - uIrisOffset, 0.001, 0.999);
+        vec3 shiftedIris = texture2D(uMap, shiftedUv).rgb;
+        color = mix(color, shiftedIris, trackMask * 0.78);
+      }
+      // Vivid luminous iris ignition + breathing glow + subtle light spill onto lashes/brow
+      float pulseWave = 0.80 + 0.20 * sin(uTime * 1.9);
+      float irisGlow = trackMask * (uFocusGlow * 0.48 * pulseWave + uFocusBoost * 0.52) * smoothstep(0.08, 0.72, lum(color) + 0.14);
+      color += mix(uCoreColor, uLightColor, 0.70) * irisGlow;
+      float spill0 = exp(-pow(length((uv - uEye0.xy) * vec2(uImgAspect * 0.85, 1.15)) / 0.14, 2.0));
+      float spill1 = uEye1.z > 0.001 ? exp(-pow(length((uv - uEye1.xy) * vec2(uImgAspect * 0.85, 1.15)) / 0.14, 2.0)) : 0.0;
+      color += uCoreColor * max(spill0, spill1) * uFocusGlow * eyeOpenFactor * (0.11 + 0.05 * uFocusBoost);
+    }
 
-    // Optional clean left negative-space fade (e.g., clears stray backdrop shapes behind left glass panels)
+    float luma = lum(color);
+
+    // Polarity-aware subtle palette lock (preserves crisp studio contrast!)
+    if (uIsLight > 0.5) {
+      color = mix(color, color * 0.96 + uLightColor * 0.05, smoothstep(0.76, 1.0, luma));
+    } else {
+      color = mix(uBaseColor, color, smoothstep(0.0, 0.14, luma + 0.05));
+      color = mix(color, color * 0.95 + uLightColor * 0.06, smoothstep(0.74, 1.0, luma));
+    }
+
+    // Optional clean left negative-space veil (keeps glass panels clear)
     if (uLeftCleanMask > 0.01) {
       float leftFade = (1.0 - smoothstep(0.32, 0.50, vUv.x)) * smoothstep(0.38, 0.92, vUv.y);
       float midLeftFade = (1.0 - smoothstep(0.18, 0.44, vUv.x)) * smoothstep(0.32, 0.55, vUv.y);
       color = mix(color, uBaseColor, clamp(max(leftFade, midLeftFade) * uLeftCleanMask, 0.0, 0.98));
     }
 
-    // Subtle cursor-tracking atmospheric rim glow
+    // Directional key light reveal (like Blue Gaze A03-A04)
+    float keyGrad = smoothstep(0.10, 1.0, vUv.x * 0.55 + vUv.y * 0.55);
+    if (uIsLight < 0.5) {
+      color = mix(color * (0.72 + 0.28 * uKeyLight), color, keyGrad * 0.38 + 0.62 * uKeyLight);
+    }
+
+    // Vivid archetype-aware traveling studio/contour rim-light sweep (like Ember Coil B02-B03 & idle)
+    if (uRimIntensity > 0.005 && uRimSweep > -0.34 && uRimSweep < 1.44) {
+      vec2 eps = vec2(0.0022, 0.0022 * uImgAspect);
+      float lx1 = lum(texture2D(uMap, clamp(uv + vec2(eps.x, 0.0), 0.001, 0.999)).rgb);
+      float lx0 = lum(texture2D(uMap, clamp(uv - vec2(eps.x, 0.0), 0.001, 0.999)).rgb);
+      float ly1 = lum(texture2D(uMap, clamp(uv + vec2(0.0, eps.y), 0.001, 0.999)).rgb);
+      float ly0 = lum(texture2D(uMap, clamp(uv - vec2(0.0, eps.y), 0.001, 0.999)).rgb);
+      float edge = smoothstep(0.030, 0.20, length(vec2(lx1 - lx0, ly1 - ly0)));
+
+      float sweepCoord;
+      float bandWidth;
+      float edgeGain;
+      if (uArchetype == 0) {
+        sweepCoord = uv.x * 0.78 + (1.0 - uv.y) * 0.34;
+        bandWidth = 0.105;
+        edgeGain = 0.72;
+      } else if (uArchetype == 1) {
+        sweepCoord = uv.x * 0.90 + uv.y * 0.16;
+        bandWidth = 0.12;
+        edgeGain = 0.62;
+      } else if (uArchetype == 2) {
+        sweepCoord = uv.x * 0.72 + (1.0 - uv.y) * 0.36;
+        bandWidth = 0.135;
+        edgeGain = 0.68;
+      } else {
+        sweepCoord = uv.x * 0.85 + uv.y * 0.25;
+        bandWidth = 0.22;
+        edgeGain = 0.30;
+      }
+
+      float sweepBand = exp(-pow((sweepCoord - uRimSweep) / bandWidth, 2.0));
+      float sheen = uArchetype == 3
+        ? sweepBand * (0.18 + smoothstep(0.45, 0.92, luma) * 0.28)
+        : sweepBand * (edge * edgeGain + smoothstep(0.50, 0.98, luma) * 0.30);
+      float lightScale = uIsLight > 0.5 ? 0.58 : 1.0;
+      color += mix(uCoreColor, uLightColor, 0.78) * sheen * uRimIntensity * lightScale;
+    }
+
+    // Apply physical blinking eyelids / mechanical shutter on top of irises
+    if (uBlink > 0.002 && (uEye0.z > 0.001 || uEye1.z > 0.001)) {
+      color = applyMode3Blink(uv, uEye0, uIris0, color);
+      color = applyMode3Blink(uv, uEye1, uIris1, color);
+    }
+
+    // Dual focal glint ignition & breathing pulse (locked to eyes/headlights/cockpit/bell)
+    vec2 aspectImg = vec2(uImgAspect, 1.0);
+    float glintRadius = uArchetype == 0 ? 0.048 : uArchetype == 1 ? 0.040 : uArchetype == 2 ? 0.058 : 0.095;
+    float d0 = length((uv - uGlint0) * aspectImg);
+    float d1 = uHasGlint2 > 0.5 ? length((uv - uGlint1) * aspectImg) : 9.0;
+    float g0 = exp(-pow(d0 / glintRadius, 2.0));
+    float g1 = uHasGlint2 > 0.5 ? exp(-pow(d1 / glintRadius, 2.0)) : 0.0;
+    float breathPulse = 0.80 + 0.20 * sin(uTime * 1.9);
+    float focalAmp = (uFocusGlow * 0.32 * breathPulse + uFocusBoost * 0.34) * (uIsLight > 0.5 ? 0.45 : 1.0) * (uEye0.z > 0.001 ? eyeOpenFactor : 1.0);
+    vec2 ptrShift = (uPointer - vec2(0.5)) * 0.014;
+    float coreDot0 = exp(-pow(length((uv - (uGlint0 + ptrShift)) * aspectImg) / (glintRadius * 0.32), 2.0));
+    float coreDot1 = uHasGlint2 > 0.5 ? exp(-pow(length((uv - (uGlint1 + ptrShift)) * aspectImg) / (glintRadius * 0.32), 2.0)) : 0.0;
+    float glintMask = (g0 + g1) * smoothstep(0.14, 0.90, luma + 0.20);
+    color += mix(uCoreColor, uLightColor, 0.65) * glintMask * focalAmp;
+    color += uLightColor * (coreDot0 + coreDot1) * (uFocusGlow * 0.30 * breathPulse + uFocusBoost * 0.42) * (uIsLight > 0.5 ? 0.35 : 1.0) * (uEye0.z > 0.001 ? eyeOpenFactor : 1.0);
+
+    // Crisp horizontal anamorphic headlight/optical lens flare streak
+    if (uAnamorphic > 0.5) {
+      float flareVis = (uFocusGlow * (0.45 + 0.55 * pow(max(sin(uTime * 0.95), 0.0), 4.0)) + uFocusBoost * 0.95) * (uEye0.z > 0.001 ? eyeOpenFactor : 1.0);
+      vec2 df0 = uv - (uGlint0 + ptrShift * 0.5);
+      float streak0 = exp(-pow(df0.x / 0.16, 2.0)) * exp(-pow(df0.y / 0.0065, 2.0));
+      float streak1 = 0.0;
+      if (uHasGlint2 > 0.5) {
+        vec2 df1 = uv - (uGlint1 + ptrShift * 0.5);
+        streak1 = exp(-pow(df1.x / 0.16, 2.0)) * exp(-pow(df1.y / 0.0065, 2.0));
+      }
+      color += mix(uCoreColor, uLightColor, 0.85) * (streak0 + streak1) * flareVis * 0.55;
+    }
+
+    // Opening radial ignition pulse ring (like Blue Gaze A05)
+    if (uFocusPulse > 0.002) {
+      float ringRadius = (1.0 - uFocusPulse) * 0.36;
+      float ringDist = min(d0, d1);
+      float ring = exp(-pow((ringDist - ringRadius) / 0.055, 2.0));
+      color += uLightColor * ring * uFocusPulse * (uIsLight > 0.5 ? 0.22 : 0.42);
+    }
+
+    // Underwater-only gentle upper sunbeam caustics (zero fog on subject!)
+    if (uAquatic > 0.5) {
+      float upperWater = smoothstep(0.36, 0.95, vUv.y);
+      float rays = pow(sin(vUv.x * 16.0 - vUv.y * 5.0 + uTime * 0.52) * 0.5 + 0.5, 4.0);
+      float rays2 = pow(sin(vUv.x * 9.5 + vUv.y * 3.0 - uTime * 0.34) * 0.5 + 0.5, 3.0);
+      float beam = (rays * 0.6 + rays2 * 0.4) * upperWater * (1.0 - centerBoost * 0.55);
+      color += mix(uCoreColor, uLightColor, 0.5) * beam * 0.15;
+    }
+
+    // Animated shimmering Aurora Borealis waves (restricted strictly to upper sky!)
+    if (uAuroraWave > 0.5) {
+      float skyMask = smoothstep(0.42, 0.88, vUv.y) * smoothstep(0.16, 0.68, vUv.x);
+      float wave1 = sin(vUv.x * 7.5 + sin(vUv.y * 4.5 + uTime * 0.45) * 1.6 - uTime * 0.35);
+      float curtain = pow(max(wave1 * 0.5 + 0.5, 0.0), 4.0);
+      float shimmer = 0.65 + 0.35 * sin(uTime * 1.4 + vUv.x * 11.0);
+      color += mix(uCoreColor, uLightColor, 0.65) * curtain * skyMask * shimmer * 0.24;
+    }
+
+    // Crisp horizontal moonlight reflection shimmer on lower water plane (zero hull warp!)
+    if (uWaterShimmer > 0.5) {
+      float waterBand = smoothstep(0.48, 0.24, vUv.y);
+      float glints = pow(sin(vUv.y * 120.0 + uTime * 2.2 + sin(vUv.x * 28.0 - uTime * 0.9) * 1.8) * 0.5 + 0.5, 6.0);
+      float reflMask = smoothstep(0.08, 0.55, lum(color) + 0.06);
+      color += mix(uCoreColor, uLightColor, 0.82) * glints * waterBand * reflMask * 0.22;
+    }
+
+    // Dramatic periodic atmospheric storm lightning flash
+    if (uLightning > 0.005) {
+      float skyGlow = smoothstep(0.15, 0.95, vUv.y * 0.72 + (1.0 - abs(vUv.x - 0.5)) * 0.28);
+      color += mix(uCoreColor, uLightColor, 0.75) * skyGlow * uLightning * 0.34;
+    }
+
+    // Clean wide cursor-tracking studio softbox light (zero jagged pixel noise!)
     vec2 aspectVec = vec2(uResolution.x / max(uResolution.y, 1.0), 1.0);
-    float ptrGlow = exp(-pow(length((vUv - uPointer) * aspectVec) / 0.36, 2.0));
-    color += mix(uCoreColor, uLightColor, 0.4) * ptrGlow * 0.065;
+    float softbox = exp(-pow(length((vUv - uPointer) * aspectVec) / 0.40, 2.0));
+    float softboxStrength = uIsLight > 0.5 ? 0.036 : 0.085;
+    color += mix(uCoreColor, uLightColor, 0.5) * softbox * softboxStrength * uReveal;
 
-    // Gentle breathing shimmer on brightest specular highlights
-    float breathPulse = 0.92 + 0.08 * sin(uTime * 1.15);
-    color += uLightColor * smoothstep(0.72, 1.0, luma) * 0.06 * breathPulse;
-
-    // Subtle edge vignette anchored to base color
-    float vig = 1.0 - smoothstep(0.46, 1.18, length((vUv - vec2(0.5)) * vec2(1.14, 1.02)));
-    color = mix(uBaseColor, color, 0.74 + 0.26 * vig);
+    // Gentle edge vignette anchored to base color (subtle on light themes)
+    float vig = 1.0 - smoothstep(0.50, 1.24, length((vUv - vec2(0.5)) * vec2(1.12, 1.02)));
+    float vigFloor = uIsLight > 0.5 ? 0.92 : 0.78;
+    color = mix(uBaseColor, color, vigFloor + (1.0 - vigFloor) * vig);
 
     // Light-sweep unveil reveal (F0 -> F3)
-    float behindSweep = 1.0 - smoothstep(uSweepX - 0.035, uSweepX + 0.025, vUv.x);
-    color = mix(uBaseColor, color, clamp(max(uReveal, behindSweep * 0.92), 0.0, 1.0));
+    float behindSweep = 1.0 - smoothstep(uSweepX - 0.03, uSweepX + 0.025, vUv.x);
+    color = mix(uBaseColor, color, clamp(max(uReveal, behindSweep * 0.90), 0.0, 1.0));
     if (uSweepActive > 0.001) {
-      float pxWidth = max(2.0 / max(uResolution.x, 1.0), 0.0020);
+      float pxWidth = max(2.0 / max(uResolution.x, 1.0), 0.0019);
       float beam = exp(-pow((vUv.x - uSweepX) / pxWidth, 2.0));
       float trailDist = uSweepX - vUv.x;
-      float trail = step(0.0, trailDist) * exp(-trailDist * 9.0);
-      color += uLightColor * beam * uSweepActive * 0.92;
-      color += uCoreColor * trail * uSweepActive * 0.28;
+      float trail = step(0.0, trailDist) * exp(-trailDist * 9.5);
+      color += uLightColor * beam * uSweepActive * (uIsLight > 0.5 ? 0.65 : 0.95);
+      color += uCoreColor * trail * uSweepActive * (uIsLight > 0.5 ? 0.16 : 0.28);
     }
 
     color += uLightColor * rippleRing;
